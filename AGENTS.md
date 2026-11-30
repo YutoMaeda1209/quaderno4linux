@@ -12,6 +12,7 @@ Rust と GPUI Kit で実装しています。機能や使い方は [README.md](R
   - `dialogs.rs`: ダイアログと通知
   - `settings/`: 端末の設定ダイアログ (`mod.rs`: ダイアログと共通の部品、`general.rs`: 「一般」のタブ、`wifi.rs`: 「Wi-Fi」のタブ)
   - `tasks.rs`: バックグラウンド処理
+  - `update.rs`: 起動時の新しいバージョンの確認 (GitHub の Releases)
 - `crates/quaderno-mock`: 開発とテスト用のモック端末。E2E テスト (`tests/end_to_end.rs`) もここにある
 - `packaging/linux`: udev ルールとデスクトップエントリ
 - `packaging/licenses`: 依存クレートのライセンス一覧 (`THIRD_PARTY_LICENSES.html`) を生成する cargo-about の設定とテンプレート。\
