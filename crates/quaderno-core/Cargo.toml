@@ -12,7 +12,7 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "native-tls"] }
+reqwest = { workspace = true, features = ["multipart"] }
 num-bigint = { version = "0.4", features = ["rand"] }
 rand = "0.8"
 sha2 = "0.10"

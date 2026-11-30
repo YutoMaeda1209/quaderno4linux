@@ -154,12 +154,15 @@ impl QuadernoApp {
         });
         // ダイアログと通知にはウィンドウの `Root` が必要で、これはこのビューを作ったあとにしか存在
         // しない。
-        cx.defer_in(window, move |this, window, cx| match initial_address {
-            Some(addr) => match DeviceAddress::parse(&addr) {
-                Ok(addr) => this.connect_to(addr, window, cx),
-                Err(e) => this.notify_error("アドレスが正しくありません", &e, window, cx),
-            },
-            None => this.discover(window, cx),
+        cx.defer_in(window, move |this, window, cx| {
+            this.check_for_updates(window, cx);
+            match initial_address {
+                Some(addr) => match DeviceAddress::parse(&addr) {
+                    Ok(addr) => this.connect_to(addr, window, cx),
+                    Err(e) => this.notify_error("アドレスが正しくありません", &e, window, cx),
+                },
+                None => this.discover(window, cx),
+            }
         });
         this
     }

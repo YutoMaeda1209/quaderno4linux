@@ -14,6 +14,7 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::{Context, Entity, Focusable, SharedString, Window, prelude::*, px};
 
 use crate::app::QuadernoApp;
+use crate::update::Release;
 
 type Submit = Rc<dyn Fn(&mut QuadernoApp, String, &mut Window, &mut Context<QuadernoApp>)>;
 
@@ -178,6 +179,26 @@ impl QuadernoApp {
         self.push_toast(NotificationType::Success, message, window, cx);
     }
 
+    /// 新しいバージョンが出ていることを知らせる。見逃さないよう、閉じるまで表示したままにする。
+    pub fn notify_update(&mut self, release: &Release, window: &mut Window, cx: &mut Context<Self>) {
+        let message = format!("新しいバージョン {} が公開されています", release.version);
+        self.push_log(message.clone());
+        let url = release.url.clone();
+        let note = Notification::new()
+            .id::<UpdateKey>()
+            .with_type(NotificationType::Info)
+            .message(message)
+            .autohide(false)
+            .action(move |_, _, _| {
+                let url = url.clone();
+                Button::new("open-release")
+                    .label("リリースページを開く")
+                    .outline()
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            });
+        window.push_notification(note, cx);
+    }
+
     fn push_toast(
         &mut self,
         kind: NotificationType,
@@ -230,3 +251,5 @@ const TOAST_DURATION: Duration = Duration::from_secs(10);
 
 /// このアプリの通知を識別する ID の型。通知を 1 つずつ消せるようにするため。
 struct ToastKey;
+
+struct UpdateKey;

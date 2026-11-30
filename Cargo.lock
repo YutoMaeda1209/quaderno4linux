@@ -5507,7 +5507,9 @@ dependencies = [
  "gpui-kit",
  "log",
  "quaderno-core",
+ "reqwest",
  "rust-embed",
+ "serde",
 ]
 
 [[package]]

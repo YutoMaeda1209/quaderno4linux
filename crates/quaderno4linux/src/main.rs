@@ -5,6 +5,7 @@ mod dialogs;
 mod explorer;
 mod settings;
 mod tasks;
+mod update;
 
 use std::fs::File;
 use std::io::Write;
