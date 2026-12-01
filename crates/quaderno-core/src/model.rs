@@ -7,18 +7,17 @@ use serde::{Deserialize, Deserializer};
 /// ルートフォルダ ("Document") の ID。
 pub const ROOT_FOLDER_ID: &str = "root";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryType {
     Document,
     Folder,
-    #[default]
     #[serde(other)]
     Unknown,
 }
 
 /// 端末上の文書またはフォルダ。
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Entry {
     pub entry_id: String,
     pub entry_name: String,

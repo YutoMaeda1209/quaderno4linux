@@ -18,14 +18,12 @@ use quaderno_core::{DeviceClient, Entry, format_date, format_size};
 
 use crate::app::actions::*;
 use crate::app::{Clipboard, ClipboardMode, Connection, QuadernoApp, device_status, is_double_click};
-use crate::cloud::{is_cloud_only, presence_marks};
+use crate::cloud::presence_marks;
 use crate::tasks::TaskProgress;
 
 impl QuadernoApp {
-    /// 端末の現在のフォルダの項目を一覧に表示する。同期がオンなら、クラウドにだけある項目も加える。
+    /// 端末の現在のフォルダの項目を一覧に表示する。同期がオンなら、クラウドにだけある項目も作り直す。
     pub fn set_entries(&mut self, mut entries: Vec<Entry>) {
-        let cloud_only = self.cloud_only_entries(&entries);
-        entries.extend(cloud_only);
         entries.sort_by(|a, b| {
             b.is_folder()
                 .cmp(&a.is_folder())
@@ -35,6 +33,7 @@ impl QuadernoApp {
         self.entries = entries;
         self.cursor = self.cursor.filter(|&c| c < self.entries.len());
         self.anchor = self.anchor.filter(|&c| c < self.entries.len());
+        self.update_cloud_only();
     }
 
     /// 接続中で、ほかの処理を実行していなければ `true`。
@@ -42,9 +41,8 @@ impl QuadernoApp {
         self.client().is_some() && self.busy.is_none()
     }
 
-    /// 選択中の端末の項目 (クラウドにだけある項目は端末で操作できないので除く)。
     pub fn selected_entries(&self) -> Vec<Entry> {
-        self.entries.iter().filter(|e| self.selection.contains(&e.entry_id) && !is_cloud_only(e)).cloned().collect()
+        self.entries.iter().filter(|e| self.selection.contains(&e.entry_id)).cloned().collect()
     }
 
     pub fn require_client(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<DeviceClient>> {
@@ -106,11 +104,15 @@ impl QuadernoApp {
     }
 
     fn open_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.entries.get(ix).cloned() else { return };
-        if is_cloud_only(&entry) {
-            let message = format!("「{}」はクラウドにだけあります。同期すると端末に保存されます", entry.entry_name);
-            self.notify_warning(message, window, cx);
-        } else if entry.is_folder() {
+        let Some(entry) = self.entries.get(ix).cloned() else {
+            // 端末の項目のあとの行は、クラウドにだけある項目。
+            if let Some(item) = self.cloud_only.get(ix - self.entries.len()) {
+                let message = format!("「{}」はクラウドにだけあります。同期すると端末に保存されます", item.name);
+                self.notify_warning(message, window, cx);
+            }
+            return;
+        };
+        if entry.is_folder() {
             let mut path = self.path.clone();
             path.push((entry.entry_id, entry.entry_name));
             self.navigate(path, window, cx);
@@ -737,7 +739,10 @@ impl TableDelegate for EntryTable {
     }
 
     fn rows_count(&self, cx: &App) -> usize {
-        self.app.upgrade().map_or(0, |app| app.read(cx).entries.len())
+        self.app.upgrade().map_or(0, |app| {
+            let this = app.read(cx);
+            this.entries.len() + this.cloud_only.len()
+        })
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -757,12 +762,12 @@ impl TableDelegate for EntryTable {
             match this.entries.get(row_ix) {
                 Some(e) => (
                     this.selection.contains(&e.entry_id),
-                    is_cloud_only(e)
-                        || this.clipboard.as_ref().is_some_and(|c| {
-                            c.mode == ClipboardMode::Cut && c.entries.iter().any(|x| x.entry_id == e.entry_id)
-                        }),
+                    this.clipboard.as_ref().is_some_and(|c| {
+                        c.mode == ClipboardMode::Cut && c.entries.iter().any(|x| x.entry_id == e.entry_id)
+                    }),
                 ),
-                None => (false, false),
+                // クラウドにだけある項目は、端末にないことがわかるよう薄く表示する。
+                None => (false, true),
             }
         };
         row.when(selected, |el| el.bg(cx.theme().table_active))
@@ -777,27 +782,21 @@ impl TableDelegate for EntryTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some((e, presence)) = self.app.upgrade().and_then(|app| {
-            let this = app.read(cx);
-            let e = this.entries.get(row_ix)?.clone();
-            let presence = this.presence(&e);
-            Some((e, presence))
-        }) else {
-            return div().into_any_element();
+        let Some(app) = self.app.upgrade() else { return div().into_any_element() };
+        let this = app.read(cx);
+        let Some(e) = this.entries.get(row_ix).cloned() else {
+            let item = this.cloud_only.get(row_ix - this.entries.len()).cloned();
+            return match (col_ix, item) {
+                (0, Some(item)) => {
+                    name_cell(row_ix, &item.name, item.is_folder, Some((false, true)), cx).into_any_element()
+                }
+                _ => div().into_any_element(),
+            };
         };
+        let presence = this.on_cloud(&e).map(|cloud| (true, cloud));
         let muted = cx.theme().muted_foreground;
         match col_ix {
-            0 => {
-                let (icon, color) =
-                    if e.is_folder() { (IconName::Folder, cx.theme().primary) } else { (IconName::File, muted) };
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .child(Icon::new(icon).small().text_color(color))
-                    .child(div().truncate().child(e.entry_name))
-                    .when_some(presence, |el, (device, cloud)| el.child(presence_marks(row_ix, device, cloud, cx)))
-                    .into_any_element()
-            }
+            0 => name_cell(row_ix, &e.entry_name, e.is_folder(), presence, cx).into_any_element(),
             1 => div().text_color(muted).child(e.file_size.map(format_size).unwrap_or_default()).into_any_element(),
             2 => div()
                 .text_color(muted)
@@ -812,9 +811,13 @@ impl TableDelegate for EntryTable {
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
         let app = self.app.upgrade()?;
-        let e = app.read(cx).entries.get(row_ix)?;
+        let this = app.read(cx);
+        let name = match this.entries.get(row_ix) {
+            Some(e) => &e.entry_name,
+            None => &this.cloud_only.get(row_ix - this.entries.len())?.name,
+        };
         match col_ix {
-            0 => Some(e.entry_name.clone().into()),
+            0 => Some(name.clone().into()),
             _ => None,
         }
     }
@@ -822,6 +825,18 @@ impl TableDelegate for EntryTable {
     fn render_empty(&mut self, _: &mut Window, _: &mut Context<TableState<Self>>) -> impl IntoElement {
         empty_state(Some(IconName::Inbox), "このフォルダは空です", "ファイルをドロップしてアップロードできます")
     }
+}
+
+/// 名前の列。同期がオンなら、端末とクラウドのそれぞれにあるか (`presence`) のマークも表示する。
+fn name_cell(row_ix: usize, name: &str, is_folder: bool, presence: Option<(bool, bool)>, cx: &App) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    let (icon, color) = if is_folder { (IconName::Folder, cx.theme().primary) } else { (IconName::File, muted) };
+    h_flex()
+        .min_w_0()
+        .gap_2()
+        .child(Icon::new(icon).small().text_color(color))
+        .child(div().truncate().child(name.to_string()))
+        .when_some(presence, |el, (device, cloud)| el.child(presence_marks(row_ix, device, cloud, cx)))
 }
 
 /// `name` を返す。すでに使われていれば `name (コピー)`、`name (コピー 2)` … を返す (拡張子は保つ)。

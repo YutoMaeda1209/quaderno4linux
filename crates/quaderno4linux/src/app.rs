@@ -105,6 +105,8 @@ pub struct QuadernoApp {
     pub anchor: Option<usize>,
     pub cursor: Option<usize>,
     pub clipboard: Option<Clipboard>,
+    /// クラウドにだけある項目。一覧で `entries` のあとに表示する。
+    pub cloud_only: Vec<crate::cloud::CloudOnlyItem>,
     pub table: Entity<TableState<EntryTable>>,
 
     pub sync_settings: SyncSettings,
@@ -156,6 +158,7 @@ impl QuadernoApp {
             anchor: None,
             cursor: None,
             clipboard: None,
+            cloud_only: Vec::new(),
             table,
             sync_settings,
             sync_state: None,
@@ -396,6 +399,7 @@ impl QuadernoApp {
         self.connection = Connection::Disconnected;
         self.sync_state = None;
         self.entries.clear();
+        self.cloud_only.clear();
         self.selection.clear();
         self.path.truncate(1);
         self.push_log("切断しました");

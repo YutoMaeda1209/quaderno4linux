@@ -25,7 +25,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{AnyElement, App, Context, Entity, Window, div, prelude::*, px};
-use quaderno_core::{Entry, EntryType, format_date};
+use quaderno_core::{Entry, format_date};
 use serde::{Deserialize, Serialize};
 
 use self::google_drive::{Authorization, GoogleDrive, OAuthClient};
@@ -40,8 +40,6 @@ const DEFAULT_FOLDER: &str = "/Quaderno";
 const GOOGLE_CREDENTIALS_URL: &str = "https://console.cloud.google.com/apis/credentials";
 /// ブラウザで許可してもらうのを待つ時間。
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
-/// クラウドにだけある項目をファイル一覧に表示するときの、項目 ID の接頭辞。
-const CLOUD_ONLY_PREFIX: &str = "cloud-only:";
 
 /// 同期先のサービス。ほかのサービスに対応するときは、ここに追加して [`SyncSettings::storage`] で
 /// [`CloudStorage`] を作る。
@@ -172,9 +170,12 @@ fn normalize_folder(input: &str) -> String {
     if parts.is_empty() { DEFAULT_FOLDER.into() } else { format!("/{}", parts.join("/")) }
 }
 
-/// クラウドにだけある項目なら `true`。端末の操作の対象にしない。
-pub fn is_cloud_only(entry: &Entry) -> bool {
-    entry.entry_id.starts_with(CLOUD_ONLY_PREFIX)
+/// 前回の同期のあとクラウドにあり、端末の現在のフォルダにない項目。端末の操作の対象にはせず、ファ
+/// イル一覧の端末の項目のあとに表示するだけにする。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudOnlyItem {
+    pub name: String,
+    pub is_folder: bool,
 }
 
 impl QuadernoApp {
@@ -204,43 +205,25 @@ impl QuadernoApp {
         if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
     }
 
-    /// 前回の同期のあとクラウドにあり、端末の現在のフォルダにない項目。
-    pub fn cloud_only_entries(&self, device_entries: &[Entry]) -> Vec<Entry> {
-        let Some(state) = &self.sync_state else { return Vec::new() };
-        let dir = self.current_relative_path();
-        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-        state
-            .cloud
-            .iter()
-            .filter_map(|(path, &is_folder)| {
-                let name = path.strip_prefix(&prefix)?;
-                (!name.contains('/') && !device_entries.iter().any(|e| e.entry_name == name)).then(|| Entry {
-                    entry_id: format!("{CLOUD_ONLY_PREFIX}{path}"),
-                    entry_name: name.to_string(),
-                    entry_type: if is_folder { EntryType::Folder } else { EntryType::Document },
-                    entry_path: format!("Document/{path}"),
-                    ..Default::default()
-                })
-            })
-            .collect()
+    /// クラウドにだけある項目 ([`QuadernoApp::cloud_only`]) を、今の同期の状態と端末の現在のフォルダ
+    /// の項目から作り直す。
+    pub fn update_cloud_only(&mut self) {
+        self.cloud_only = match &self.sync_state {
+            Some(state) => cloud_only_items(state, &self.current_relative_path(), &self.entries),
+            None => Vec::new(),
+        };
     }
 
-    /// 項目が `(端末にある, クラウドにある)` か。同期がオフなら `None`。
-    pub fn presence(&self, entry: &Entry) -> Option<(bool, bool)> {
+    /// 端末の項目がクラウドにもあるか。同期がオフなら `None`。
+    pub fn on_cloud(&self, entry: &Entry) -> Option<bool> {
         let state = self.sync_state.as_ref()?;
-        Some((!is_cloud_only(entry), state.cloud.contains_key(&self.relative_path(&entry.entry_name))))
-    }
-
-    /// 一覧のクラウドにだけある項目を、今の同期の状態で作り直す。
-    fn refresh_cloud_entries(&mut self) {
-        let device: Vec<Entry> = self.entries.iter().filter(|e| !is_cloud_only(e)).cloned().collect();
-        self.set_entries(device);
+        Some(state.cloud.contains_key(&self.relative_path(&entry.entry_name)))
     }
 
     /// 接続した直後に、設定に従って同期する。
     pub fn sync_after_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_sync_state();
-        self.refresh_cloud_entries();
+        self.update_cloud_only();
         if self.sync_settings.ready() && self.sync_settings.sync_on_connect {
             self.sync_now(window, cx);
         }
@@ -354,7 +337,7 @@ impl QuadernoApp {
         }
         self.sync_settings = new;
         self.reload_sync_state();
-        self.refresh_cloud_entries();
+        self.update_cloud_only();
         self.notify_success("同期の設定を保存しました", window, cx);
     }
 
@@ -487,6 +470,23 @@ pub fn presence_marks(row_ix: usize, device: bool, cloud: bool, cx: &App) -> imp
             "クラウド",
         ),
     )
+}
+
+/// 前回の同期のあとクラウドにあった項目のうち、フォルダ `dir` (ルートからの相対パス) の直下にあり、
+/// 端末のそのフォルダの項目 `device` にないもの。フォルダを先に、名前の順に並べる。
+fn cloud_only_items(state: &SyncState, dir: &str, device: &[Entry]) -> Vec<CloudOnlyItem> {
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let mut items: Vec<CloudOnlyItem> = state
+        .cloud
+        .iter()
+        .filter_map(|(path, &is_folder)| {
+            let name = path.strip_prefix(&prefix)?;
+            (!name.contains('/') && !device.iter().any(|e| e.entry_name == name))
+                .then(|| CloudOnlyItem { name: name.to_string(), is_folder })
+        })
+        .collect();
+    items.sort_by(|a, b| b.is_folder.cmp(&a.is_folder).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    items
 }
 
 fn report_summary(report: &SyncReport) -> String {
@@ -644,6 +644,20 @@ mod tests {
         assert_eq!(SyncSettings::load(&dir), settings);
         assert!(settings.ready());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lists_cloud_only_items_in_the_folder() {
+        let cloud = [("A", true), ("A/x.pdf", false), ("A/sub", true), ("A/sub/y.pdf", false), ("A/z.pdf", false)];
+        let state = SyncState { cloud: cloud.map(|(p, f)| (p.to_string(), f)).into(), ..Default::default() };
+        let device: Vec<Entry> = serde_json::from_str(
+            r#"[{"entry_id": "1", "entry_name": "x.pdf", "entry_type": "document", "entry_path": "Document/A/x.pdf"}]"#,
+        )
+        .unwrap();
+        let items = cloud_only_items(&state, "A", &device);
+        let item = |name: &str, is_folder| CloudOnlyItem { name: name.into(), is_folder };
+        assert_eq!(items, vec![item("sub", true), item("z.pdf", false)]);
+        assert_eq!(cloud_only_items(&state, "", &[]), vec![item("A", true)]);
     }
 
     #[test]

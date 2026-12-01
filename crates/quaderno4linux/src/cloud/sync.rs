@@ -419,14 +419,9 @@ impl Apply<'_> {
             }
             Action::CreateDeviceFolder(path) => {
                 let (parent, name) = split_path(path);
-                let id = self.device.create_folder(&self.dev.folder_id(parent)?, name)?;
-                let entry = Entry {
-                    entry_id: id,
-                    entry_name: name.to_string(),
-                    entry_type: EntryType::Folder,
-                    entry_path: format!("Document/{path}"),
-                    ..Default::default()
-                };
+                self.device.create_folder(&self.dev.folder_id(parent)?, name)?;
+                // 中にファイルを入れるのに、作成したフォルダの項目が要る。
+                let entry = self.device.resolve_path(&format!("Document/{path}"))?;
                 self.dev.entries.insert(path.clone(), entry);
             }
             Action::Upload { path, replace } => {
