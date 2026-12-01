@@ -13,6 +13,11 @@ anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
+rand = "0.8"
+sha2 = "0.10"
+urlencoding = "2"
+uuid = { version = "1", features = ["v4"] }
 reqwest.workspace = true
 gpui-kit = "0.11.0"
 env_logger = "0.11"
@@ -21,6 +26,10 @@ dirs = "6"
 # アイコンを読むが、Dev Container でビルドしたバイナリをホストで動かすとその
 # ディレクトリがない。`debug-embed` で release ビルドと同じく埋め込む。
 rust-embed = { version = "8", features = ["debug-embed"] }
+
+[dev-dependencies]
+# クラウド同期の E2E テストでモック端末を使う。
+quaderno-mock = { path = "../quaderno-mock" }
 
 [package.metadata.deb]
 maintainer = "Yuto Maeda <yuto.maeda@mendako.dev>"

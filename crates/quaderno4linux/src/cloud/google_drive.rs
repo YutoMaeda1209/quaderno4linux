@@ -21,9 +21,10 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{CloudEntry, CloudListing, CloudStorage};
-use crate::client::{Progress, ProgressReader};
-use crate::error::{Error, Result};
+use anyhow::{Result, anyhow, bail};
+use quaderno_core::Progress;
+
+use super::storage::{CloudEntry, CloudListing, CloudStorage};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -97,9 +98,7 @@ impl Authorization {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        return Err(Error::Cloud(
-                            "時間内に Google アカウントへのアクセスが許可されませんでした".into(),
-                        ));
+                        bail!("時間内に Google アカウントへのアクセスが許可されませんでした");
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -118,7 +117,7 @@ impl Authorization {
                 ("code_verifier", &self.verifier),
             ],
         )?;
-        token.refresh_token.ok_or_else(|| Error::Cloud("リフレッシュトークンが返されませんでした".into()))
+        token.refresh_token.ok_or_else(|| anyhow!("リフレッシュトークンが返されませんでした"))
     }
 }
 
@@ -149,13 +148,13 @@ fn receive_redirect(mut stream: TcpStream, expected_state: &str) -> Result<Optio
         .collect();
     if params.get("state").map(String::as_str) != Some(expected_state) {
         respond(&mut stream, "400 Bad Request", "認可の応答が正しくありません。アプリからやり直してください。")?;
-        return Err(Error::Cloud("認可の応答の state が一致しません".into()));
+        bail!("認可の応答の state が一致しません");
     }
     if let Some(error) = params.get("error") {
         respond(&mut stream, "200 OK", "アクセスが許可されませんでした。このタブを閉じてください。")?;
-        return Err(Error::Cloud(format!("Google アカウントへのアクセスが許可されませんでした ({error})")));
+        bail!("Google アカウントへのアクセスが許可されませんでした ({error})");
     }
-    let code = params.get("code").cloned().ok_or_else(|| Error::Cloud("認可コードが返されませんでした".into()))?;
+    let code = params.get("code").cloned().ok_or_else(|| anyhow!("認可コードが返されませんでした"))?;
     respond(&mut stream, "200 OK", "Quaderno4Linux と Google アカウントを連携しました。このタブを閉じてください。")?;
     Ok(Some(code))
 }
@@ -226,7 +225,7 @@ fn request_token(http: &Client, form: &[(&str, &str)]) -> Result<TokenResponse> 
         Ok(e) => format!("{} {}", e.error, e.error_description.unwrap_or_default()),
         Err(_) => format!("{status} {text}"),
     };
-    Err(Error::Cloud(format!("アクセストークンを取得できません: {}", message.trim())))
+    Err(anyhow!("アクセストークンを取得できません: {}", message.trim()))
 }
 
 /// Drive API が返すファイルの情報。
@@ -387,15 +386,11 @@ impl GoogleDrive {
             .unwrap()
             .get(path)
             .cloned()
-            .ok_or_else(|| Error::Cloud(format!("Google Drive にフォルダ {path} が見つかりません")))
+            .ok_or_else(|| anyhow!("Google Drive にフォルダ {path} が見つかりません"))
     }
 }
 
 impl CloudStorage for GoogleDrive {
-    fn name(&self) -> &str {
-        "Google Drive"
-    }
-
     fn list(&self) -> Result<CloudListing> {
         let root = self.root_id()?;
         let mut folders = HashMap::from([(String::new(), root.clone())]);
@@ -464,7 +459,7 @@ impl CloudStorage for GoogleDrive {
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| Error::Cloud("アップロードを開始できません".into()))?
+            .ok_or_else(|| anyhow!("アップロードを開始できません"))?
             .to_string();
         let file: DriveFile = self
             .send(|http| {
@@ -513,6 +508,23 @@ impl CloudStorage for GoogleDrive {
     }
 }
 
+/// 読み込んだバイト数を進捗コールバックに知らせる。
+struct ProgressReader<R> {
+    inner: R,
+    done: u64,
+    total: u64,
+    progress: Progress,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.done += n as u64;
+        (self.progress)(self.done, self.total);
+        Ok(n)
+    }
+}
+
 #[derive(Deserialize)]
 struct ApiErrorBody {
     error: ApiError,
@@ -531,7 +543,7 @@ fn check(resp: Response) -> Result<Response> {
     }
     let text = resp.text().unwrap_or_default();
     let message = serde_json::from_str::<ApiErrorBody>(&text).map(|b| b.error.message).unwrap_or(text);
-    Err(Error::Cloud(format!("Google Drive API のエラー ({status}): {message}")))
+    Err(anyhow!("Google Drive API のエラー ({status}): {message}"))
 }
 
 /// Drive の検索クエリの文字列リテラルの中で使えるようにする。

@@ -37,9 +37,6 @@ pub enum Error {
     #[error("Bluetooth エラー: {0}")]
     Bluetooth(String),
 
-    #[error("クラウドストレージのエラー: {0}")]
-    Cloud(String),
-
     #[error("{0}")]
     Other(String),
 }

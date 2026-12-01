@@ -1,4 +1,14 @@
-//! クラウドストレージとの同期: 同期の設定と設定ダイアログ、同期の実行、ファイル一覧のマーク。
+//! 端末の文書とクラウドストレージの同期: 同期の設定と設定ダイアログ、同期の実行、ファイル一覧のマーク。
+//!
+//! * [`storage`] – 同期先のクラウドストレージの抽象化 ([`CloudStorage`])
+//! * [`sync`] – 端末とクラウドストレージの双方向同期
+//! * [`google_drive`] – Google Drive の [`CloudStorage`] と OAuth の認可
+
+mod google_drive;
+mod storage;
+mod sync;
+#[cfg(test)]
+mod sync_e2e;
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -15,11 +25,13 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{AnyElement, App, Context, Entity, Window, div, prelude::*, px};
-use quaderno_core::cloud::google_drive::{Authorization, GoogleDrive, OAuthClient};
-use quaderno_core::cloud::{CloudStorage, SyncReport, SyncState};
 use quaderno_core::{Entry, EntryType, format_date};
 use serde::{Deserialize, Serialize};
 
+use self::google_drive::{Authorization, GoogleDrive, OAuthClient};
+use self::storage::CloudStorage;
+use self::sync::SyncReport;
+pub use self::sync::SyncState;
 use crate::app::{Connection, QuadernoApp};
 
 const SETTINGS_FILE: &str = "sync.json";
@@ -261,8 +273,7 @@ impl QuadernoApp {
                     let progress = progress.clone();
                     move |d: String| progress.set_detail(d)
                 };
-                let result =
-                    quaderno_core::cloud::sync(&client, storage.as_ref(), &mut state, &detail, &progress.callback());
+                let result = sync::sync(&client, storage.as_ref(), &mut state, &detail, &progress.callback());
                 // 失敗しても、それまでに同期できた分を残す。
                 state.save(&state_path).context("同期の状態を保存できません")?;
                 Ok((result?, state))
@@ -370,7 +381,7 @@ impl QuadernoApp {
             "ブラウザで Google アカウントへのアクセスを許可してください",
             window,
             cx,
-            move |_| Ok(auth.finish(AUTHORIZATION_TIMEOUT)?),
+            move |_| auth.finish(AUTHORIZATION_TIMEOUT),
             move |this, result, window, cx| match result {
                 Ok(token) => {
                     let mut settings = this.sync_settings.clone();

@@ -5,9 +5,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Mutex;
 
-use quaderno_core::cloud::{CloudEntry, CloudListing, CloudStorage, SyncReport, SyncState, sync};
-use quaderno_core::{DeviceAddress, DeviceClient, Error, ROOT_FOLDER_ID, Registration, Result, no_progress};
+use anyhow::{Result, bail};
+use quaderno_core::{DeviceAddress, DeviceClient, ROOT_FOLDER_ID, Registration, no_progress};
 use quaderno_mock::MockDevice;
+
+use super::storage::{CloudEntry, CloudListing, CloudStorage};
+use super::sync::{SyncReport, SyncState, sync};
 
 /// `(フォルダかどうか, 内容, 版)`。
 type Item = (bool, Vec<u8>, u64);
@@ -49,7 +52,7 @@ impl MemoryCloud {
     fn require_parent(&self, path: &str) -> Result<()> {
         match path.rsplit_once('/') {
             Some((parent, _)) if !self.items.lock().unwrap().get(parent).is_some_and(|v| v.0) => {
-                Err(Error::Cloud(format!("no parent folder for {path}")))
+                bail!("no parent folder for {path}")
             }
             _ => Ok(()),
         }
@@ -57,10 +60,6 @@ impl MemoryCloud {
 }
 
 impl CloudStorage for MemoryCloud {
-    fn name(&self) -> &str {
-        "Memory"
-    }
-
     fn list(&self) -> Result<CloudListing> {
         let paths: Vec<String> = self.items.lock().unwrap().keys().cloned().collect();
         Ok(CloudListing { root: "memory".into(), entries: paths.iter().map(|p| self.entry(p)).collect() })

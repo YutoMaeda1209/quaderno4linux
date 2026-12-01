@@ -6,17 +6,16 @@ Rust と GPUI Kit で実装しています。機能や使い方は [README.md](R
 ## 構成
 
 - `crates/quaderno-core`: プロトコル実装 (USB モード切替、Bluetooth PAN、mDNS 検索、ペアリング、認証、文書 API)。GUI に依存しない
-  - `cloud/`: クラウドストレージとの同期 (`mod.rs`: サービスを抽象化した `CloudStorage`、`sync.rs`: 同期の処理、`google_drive.rs`: Google Drive の実装と OAuth の認可)。\
-    ほかのサービスに対応するときは `CloudStorage` を実装し、アプリの `cloud.rs` の `Provider` に追加する
 - `crates/quaderno4linux`: GPUI Kit のデスクトップアプリ
   - `app.rs`: 接続とレイアウト
   - `explorer.rs`: ファイル一覧と操作
   - `dialogs.rs`: ダイアログと通知
   - `settings/`: 端末の設定ダイアログ (`mod.rs`: ダイアログと共通の部品、`general.rs`: 「一般」のタブ、`wifi.rs`: 「Wi-Fi」のタブ)
-  - `cloud.rs`: クラウド同期の設定 (`~/.config/quaderno4linux/sync.json`)、設定ダイアログ、同期の実行、ファイル一覧のマーク
+  - `cloud/`: 端末の文書とクラウドストレージの同期 (`mod.rs`: 設定 (`~/.config/quaderno4linux/sync.json`)、設定ダイアログ、同期の実行、ファイル一覧のマーク、`storage.rs`: サービスを抽象化した `CloudStorage`、`sync.rs`: 同期の処理、`google_drive.rs`: Google Drive の実装と OAuth の認可、`sync_e2e.rs`: モック端末を使った同期のテスト)。\
+    ほかのサービスに対応するときは `CloudStorage` を実装し、`mod.rs` の `Provider` に追加する
   - `tasks.rs`: バックグラウンド処理
   - `update.rs`: 起動時の新しいバージョンの確認 (GitHub の Releases)
-- `crates/quaderno-mock`: 開発とテスト用のモック端末。E2E テスト (`tests/end_to_end.rs`、クラウド同期は `tests/cloud_sync.rs`) もここにある
+- `crates/quaderno-mock`: 開発とテスト用のモック端末。E2E テスト (`tests/end_to_end.rs`) もここにある
 - `packaging/linux`: udev ルールとデスクトップエントリ
 - `packaging/licenses`: 依存クレートのライセンス一覧 (`THIRD_PARTY_LICENSES.html`) を生成する cargo-about の設定とテンプレート。\
   リリースのワークフローで生成し、deb / rpm に同梱する

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cloud::SyncState;
 use anyhow::Context as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::group_box::GroupBox;
@@ -15,7 +16,6 @@ use gpui_kit::component::table::TableState;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{ClickEvent, Context, Entity, FocusHandle, Focusable, StyleRefinement, Window, div, prelude::*, px};
 use quaderno_core::bluetooth::{self, BluetoothDevice};
-use quaderno_core::cloud::SyncState;
 use quaderno_core::usb::UsbNetMode;
 use quaderno_core::{
     CredentialStore, Credentials, DeviceAddress, DeviceClient, DiscoveredDevice, Entry, Error, ROOT_FOLDER_ID,

@@ -5,12 +5,10 @@
 //! * [`bluetooth`] – ペアリング済みの端末との Bluetooth PAN (PANU) リンク
 //! * [`register`] – このクライアントを端末とペアリングする (PIN を使う)
 //! * [`client`] – HTTPS 上の認証済みファイル操作
-//! * [`cloud`] – 端末の文書とクラウドストレージ (Google Drive) の同期
 
 pub mod address;
 pub mod bluetooth;
 pub mod client;
-pub mod cloud;
 pub mod credentials;
 pub mod crypto;
 pub mod discovery;

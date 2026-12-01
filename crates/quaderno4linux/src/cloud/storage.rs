@@ -1,17 +1,12 @@
-//! 端末の文書とクラウドストレージの同期。
+//! 同期先のクラウドストレージの抽象化。
 //!
-//! 同期の処理 ([`sync`]) はクラウドストレージの操作を [`CloudStorage`] を通してだけ行う。ほかのサー
-//! ビス (iCloud など) に対応するときは、[`CloudStorage`] を実装すればよい。
-
-pub mod google_drive;
-mod sync;
+//! 同期の処理 ([`super::sync`]) はクラウドストレージの操作を [`CloudStorage`] を通してだけ行う。ほか
+//! のサービス (iCloud など) に対応するときは、[`CloudStorage`] を実装すればよい。
 
 use std::path::Path;
 
-pub use sync::{SyncReport, SyncState, SyncedItem, device_path, sync};
-
-use crate::client::Progress;
-use crate::error::Result;
+use anyhow::Result;
+use quaderno_core::Progress;
 
 /// 同期先フォルダの中の項目。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,9 +37,6 @@ pub struct CloudListing {
 
 /// 同期先のクラウドストレージ。パスはすべて同期先フォルダからの相対パス。
 pub trait CloudStorage: Send + Sync {
-    /// 表示用のサービス名 (`Google Drive`)。
-    fn name(&self) -> &str;
-
     /// 同期先フォルダ以下のすべての項目を列挙する。同期先フォルダがなければ作成する。
     fn list(&self) -> Result<CloudListing>;
 

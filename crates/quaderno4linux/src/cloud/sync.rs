@@ -16,10 +16,10 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CloudEntry, CloudStorage};
-use crate::client::{DeviceClient, Progress};
-use crate::error::{Error, Result};
-use crate::model::{Entry, EntryType, ROOT_FOLDER_ID, format_utc};
+use anyhow::{Result, anyhow};
+use quaderno_core::{DeviceClient, Entry, EntryType, Progress, ROOT_FOLDER_ID, format_utc};
+
+use super::storage::{CloudEntry, CloudStorage};
 
 /// 前回の同期のあと、端末とクラウドの両方にあった項目と、そのときの版。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +32,7 @@ pub struct SyncedItem {
 /// 前回の同期の状態。端末と同期先の組み合わせごとに保存する。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncState {
-    /// 同期先フォルダを識別する値 ([`super::CloudListing::root`])。
+    /// 同期先フォルダを識別する値 ([`super::storage::CloudListing::root`])。
     #[serde(default)]
     pub root: String,
     /// 最後にすべての項目を同期できた日時 (UTC の ISO 8601)。
@@ -335,7 +335,7 @@ impl DeviceSide {
     }
 
     fn get(&self, path: &str) -> Result<&Entry> {
-        self.entries.get(path).ok_or_else(|| Error::Other(format!("端末に {path} が見つかりません")))
+        self.entries.get(path).ok_or_else(|| anyhow!("端末に {path} が見つかりません"))
     }
 
     fn folder_id(&self, path: &str) -> Result<String> {
@@ -369,7 +369,7 @@ impl CloudSide {
     }
 
     fn get(&self, path: &str) -> Result<&CloudEntry> {
-        self.entries.get(path).ok_or_else(|| Error::Cloud(format!("{path} が見つかりません")))
+        self.entries.get(path).ok_or_else(|| anyhow!("クラウドに {path} が見つかりません"))
     }
 }
 
