@@ -61,7 +61,7 @@ fn main() {
 }
 
 // GPUI Component が使うアイコンのほかに、ファイル一覧の同期のマークに使うアイコンを埋め込む。
-gpui_kit::assets::icon_assets!(ExtraIcons, [Tablet, Cloud, CloudOff]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Tablet, Cloud, CloudOff, CloudDownload]);
 
 struct AppAssets;
 

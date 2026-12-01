@@ -28,7 +28,7 @@ use gpui_kit::{AnyElement, App, Context, Entity, Window, div, prelude::*, px};
 use quaderno_core::{Entry, format_date};
 use serde::{Deserialize, Serialize};
 
-use self::google_drive::{Authorization, GoogleDrive, OAuthClient};
+use self::google_drive::{Authorization, GoogleDrive, ImportReport, OAuthClient};
 use self::storage::CloudStorage;
 use self::sync::SyncReport;
 pub use self::sync::SyncState;
@@ -330,7 +330,7 @@ impl QuadernoApp {
             self.notify_warning(NO_BUILT_IN_CLIENT, window, cx);
             return;
         };
-        let auth = match Authorization::start(client) {
+        let auth = match Authorization::start(client, false) {
             Ok(auth) => auth,
             Err(e) => {
                 self.notify_error("Google アカウントと連携できませんでした", &e, window, cx);
@@ -345,25 +345,111 @@ impl QuadernoApp {
             cx,
             move |_| auth.finish(AUTHORIZATION_TIMEOUT),
             move |this, result, window, cx| match result {
-                Ok(token) => {
-                    let mut settings = this.sync_settings.clone();
-                    settings.google_drive.refresh_token = Some(token);
-                    if let Err(e) = settings.save(this.store.dir()) {
-                        this.notify_error("同期の設定を保存できませんでした", &e, window, cx);
-                        return;
+                Ok(authorized) => {
+                    if this.save_refresh_token(authorized.refresh_token, window, cx) {
+                        linked.update(cx, |v, cx| {
+                            *v = true;
+                            cx.notify();
+                        });
+                        this.notify_success("Google アカウントと連携しました", window, cx);
                     }
-                    this.sync_settings = settings;
-                    linked.update(cx, |v, cx| {
-                        *v = true;
-                        cx.notify();
-                    });
-                    this.notify_success("Google アカウントと連携しました", window, cx);
                 }
                 Err(e) => this.notify_error("Google アカウントと連携できませんでした", &e, window, cx),
             },
         );
         if started {
             cx.open_url(&url);
+        }
+    }
+
+    /// Google アカウントとの連携で受け取ったトークンを保存する。保存できたら `true`。
+    fn save_refresh_token(&mut self, token: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut settings = self.sync_settings.clone();
+        settings.google_drive.refresh_token = Some(token);
+        if let Err(e) = settings.save(self.store.dir()) {
+            self.notify_error("同期の設定を保存できませんでした", &e, window, cx);
+            return false;
+        }
+        self.sync_settings = settings;
+        true
+    }
+
+    /// ブラウザの Google Picker で Drive の PDF を選んでもらい、同期先フォルダにコピーする。`drive.file`
+    /// ではこのアプリが作ったファイルしか見えないため。端末に接続していれば、続けて同期して端末にも入
+    /// れる。
+    pub fn import_from_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sync_settings.ready() {
+            self.notify_warning(
+                "同期の設定で Google Drive との同期をオンにし、アカウントと連携してください",
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(client) = OAuthClient::built_in() else {
+            self.notify_warning(NO_BUILT_IN_CLIENT, window, cx);
+            return;
+        };
+        let auth = match Authorization::start(client.clone(), true) {
+            Ok(auth) => auth,
+            Err(e) => {
+                self.notify_error("Google Drive から取り込めませんでした", &e, window, cx);
+                return;
+            }
+        };
+        let url = auth.url().to_string();
+        let folder = self.sync_settings.google_drive.folder.clone();
+        let started = self.run_task(
+            "ブラウザで取り込む PDF を選んでください",
+            window,
+            cx,
+            move |progress| {
+                let authorized = auth.finish(AUTHORIZATION_TIMEOUT)?;
+                progress.set_detail(format!("Google Drive の {folder} にコピーしています"));
+                let drive = GoogleDrive::new(client, authorized.refresh_token.clone(), folder.clone())?;
+                let report = drive.import(&authorized.picked_file_ids)?;
+                Ok((authorized.refresh_token, folder, report))
+            },
+            |this, result, window, cx| match result {
+                Ok((token, folder, report)) => {
+                    // Picker を開いたときの認可で新しいトークンを受け取っているので、置き換える。
+                    this.save_refresh_token(token, window, cx);
+                    this.notify_import(&folder, &report, window, cx);
+                    if report.imported > 0 && this.client().is_some() {
+                        this.sync_now(window, cx);
+                    }
+                }
+                Err(e) => this.notify_error("Google Drive から取り込めませんでした", &e, window, cx),
+            },
+        );
+        if started {
+            cx.open_url(&url);
+        }
+    }
+
+    fn notify_import(&mut self, folder: &str, report: &ImportReport, window: &mut Window, cx: &mut Context<Self>) {
+        if report.imported > 0 {
+            let message = if self.client().is_some() {
+                format!("{} 件を Google Drive の {folder} にコピーしました。続けて端末と同期します", report.imported)
+            } else {
+                format!(
+                    "{} 件を Google Drive の {folder} にコピーしました。端末に接続して同期すると端末にも入ります",
+                    report.imported
+                )
+            };
+            self.notify_success(message, window, cx);
+        }
+        let mut skipped = Vec::new();
+        if report.already_synced > 0 {
+            skipped.push(format!("すでに同期先フォルダにある {} 件", report.already_synced));
+        }
+        if report.not_pdf > 0 {
+            skipped.push(format!("PDF ではない {} 件", report.not_pdf));
+        }
+        if !skipped.is_empty() {
+            self.notify_warning(format!("{}は取り込みませんでした", skipped.join("と、")), window, cx);
+        } else if report.imported == 0 {
+            self.notify_warning("ファイルが選ばれませんでした", window, cx);
         }
     }
 
@@ -398,28 +484,42 @@ impl QuadernoApp {
             format!("{} の {}{last}", settings.provider.label(), settings.folder())
         };
         let can_sync = !busy && self.client().is_some() && settings.ready();
-        v_flex().gap_2().child(div().text_xs().text_color(theme.muted_foreground).child(status)).child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("sync-now")
-                        .label("今すぐ同期")
-                        .icon(IconName::RefreshCw)
-                        .small()
-                        .outline()
-                        .disabled(!can_sync)
-                        .on_click(cx.listener(|this, _, window, cx| this.sync_now(window, cx))),
-                )
-                .child(
-                    Button::new("sync-settings")
-                        .label("設定")
-                        .icon(IconName::Settings)
-                        .small()
-                        .ghost()
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_sync_settings(window, cx))),
-                ),
-        )
+        let import = match settings.provider {
+            Provider::GoogleDrive => Button::new("import-from-drive")
+                .label("Drive から取り込む")
+                .icon(gpui_kit::assets::IconName::CloudDownload)
+                .tooltip("Google Drive にある PDF を選んで、同期先フォルダにコピーします")
+                .small()
+                .ghost()
+                .disabled(busy || !settings.ready())
+                .on_click(cx.listener(|this, _, window, cx| this.import_from_drive(window, cx))),
+        };
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(theme.muted_foreground).child(status))
+            .child(h_flex().child(import))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("sync-now")
+                            .label("今すぐ同期")
+                            .icon(IconName::RefreshCw)
+                            .small()
+                            .outline()
+                            .disabled(!can_sync)
+                            .on_click(cx.listener(|this, _, window, cx| this.sync_now(window, cx))),
+                    )
+                    .child(
+                        Button::new("sync-settings")
+                            .label("設定")
+                            .icon(IconName::Settings)
+                            .small()
+                            .ghost()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_sync_settings(window, cx))),
+                    ),
+            )
     }
 }
 
@@ -547,9 +647,8 @@ impl SyncForm {
             .text_color(muted)
             .when(OAuthClient::built_in().is_none(), |el| el.child(NO_BUILT_IN_CLIENT))
             .child(
-                "このアプリが Google Drive に保存したファイルだけを同期します。Drive の画面やほかのアプリで同期先\
-                 フォルダに入れたファイルは同期されません。PC のファイルは、このアプリで端末にアップロードすると、\
-                 次の同期で Drive にも保存されます。",
+                "このアプリが Google Drive に保存したファイルだけを同期します。Drive の画面やほかのアプリで入れた \
+                 PDF は、サイドバーの「Drive から取り込む」で選ぶと、同期先フォルダにコピーして同期します。",
             )
             .child(
                 "どちらかで削除したファイルは、もう片方からも削除します。Google Drive ではゴミ箱に移すので、\

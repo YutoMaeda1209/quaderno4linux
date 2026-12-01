@@ -5,6 +5,11 @@
 //! るので秘密として扱えず、認可にはループバックアドレスへのリダイレクトと PKCE を使う
 //! (<https://developers.google.com/identity/protocols/oauth2/native-app>)。OAuth 2.0 の処理は
 //! `oauth2` クレートに任せ、ここではリダイレクトを受け取るだけにする。
+//!
+//! `drive.file` ではこのアプリが作ったファイルしか見えないので、Drive にある PDF は Google Picker で
+//! 選んでもらい、同期先フォルダにコピーして同期の対象にする ([`GoogleDrive::import`])。デスクトップア
+//! プリでは、認可のリクエストに `trigger_onepick=true` を付けると、同意のあとに Picker が開く
+//! (<https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker>)。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -68,6 +73,13 @@ impl OAuthClient {
     }
 }
 
+/// 認可の結果。
+pub struct Authorized {
+    pub refresh_token: String,
+    /// Picker で選ばれたファイルの ID。
+    pub picked_file_ids: Vec<String>,
+}
+
 /// Google アカウントでの認可。[`Authorization::start`] で受け付けを始め、[`Authorization::url`] を
 /// ブラウザで開いてもらい、[`Authorization::finish`] でリフレッシュトークンを受け取る。
 pub struct Authorization {
@@ -79,19 +91,26 @@ pub struct Authorization {
 }
 
 impl Authorization {
-    pub fn start(client: OAuthClient) -> Result<Self> {
+    /// `pick` なら、同意のあとに Picker を開いて PDF を選んでもらう。
+    pub fn start(client: OAuthClient, pick: bool) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
         let client = client.build()?.set_redirect_uri(RedirectUrl::new(redirect_uri)?);
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let (url, state) = client
+        let mut request = client
             .authorize_url(CsrfToken::new_random)
             .add_scope(Scope::new(SCOPE.into()))
             .set_pkce_challenge(challenge)
-            // リフレッシュトークンを毎回受け取るため。
+            // リフレッシュトークンを毎回受け取るため。Picker を開くのにも必要。
             .add_extra_param("access_type", "offline")
-            .add_extra_param("prompt", "consent")
-            .url();
+            .add_extra_param("prompt", "consent");
+        if pick {
+            request = request
+                .add_extra_param("trigger_onepick", "true")
+                .add_extra_param("allow_multiple", "true")
+                .add_extra_param("mimetypes", "application/pdf");
+        }
+        let (url, state) = request.url();
         Ok(Self { client, listener, verifier, state, url: url.into() })
     }
 
@@ -100,15 +119,16 @@ impl Authorization {
         &self.url
     }
 
-    /// ブラウザからのリダイレクトを `timeout` まで待ち、リフレッシュトークンを返す。
-    pub fn finish(self, timeout: Duration) -> Result<String> {
+    /// ブラウザからのリダイレクトを `timeout` まで待ち、リフレッシュトークンと Picker で選ばれたファイル
+    /// を返す。
+    pub fn finish(self, timeout: Duration) -> Result<Authorized> {
         self.listener.set_nonblocking(true)?;
         let deadline = Instant::now() + timeout;
-        let code = loop {
+        let redirect = loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(code) = receive_redirect(stream, self.state.secret())? {
-                        break code;
+                    if let Some(redirect) = receive_redirect(stream, self.state.secret())? {
+                        break redirect;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -122,18 +142,25 @@ impl Authorization {
         };
         let token = self
             .client
-            .exchange_code(AuthorizationCode::new(code))
+            .exchange_code(AuthorizationCode::new(redirect.code))
             .set_pkce_verifier(self.verifier)
             .request(&token_client()?)
             .map_err(token_error)?;
         let refresh_token = token.refresh_token().ok_or_else(|| anyhow!("リフレッシュトークンが返されませんでした"))?;
-        Ok(refresh_token.secret().clone())
+        Ok(Authorized { refresh_token: refresh_token.secret().clone(), picked_file_ids: redirect.picked_file_ids })
     }
 }
 
-/// ブラウザからのリクエストを 1 つ受け取る。認可の結果のリダイレクトなら認可コードを返し、それ以外
+/// 認可の結果のリダイレクトで受け取る値。
+#[derive(Debug, PartialEq, Eq)]
+struct Redirect {
+    code: String,
+    picked_file_ids: Vec<String>,
+}
+
+/// ブラウザからのリクエストを 1 つ受け取る。認可の結果のリダイレクトならその値を返し、それ以外
 /// (favicon など) なら `None` を返す。
-fn receive_redirect(mut stream: TcpStream, expected_state: &str) -> Result<Option<String>> {
+fn receive_redirect(mut stream: TcpStream, expected_state: &str) -> Result<Option<Redirect>> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buf = Vec::new();
@@ -165,8 +192,12 @@ fn receive_redirect(mut stream: TcpStream, expected_state: &str) -> Result<Optio
         bail!("Google アカウントへのアクセスが許可されませんでした ({error})");
     }
     let code = params.get("code").cloned().ok_or_else(|| anyhow!("認可コードが返されませんでした"))?;
-    respond(&mut stream, "200 OK", "Quaderno4Linux と Google アカウントを連携しました。このタブを閉じてください。")?;
-    Ok(Some(code))
+    let picked_file_ids = params
+        .get("picked_file_ids")
+        .map(|ids| ids.split(',').filter(|id| !id.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
+    respond(&mut stream, "200 OK", "Quaderno4Linux に戻ってください。このタブは閉じて構いません。")?;
+    Ok(Some(Redirect { code, picked_file_ids }))
 }
 
 fn respond(stream: &mut TcpStream, status: &str, message: &str) -> Result<()> {
@@ -378,6 +409,71 @@ impl GoogleDrive {
     }
 }
 
+/// [`GoogleDrive::import`] の結果。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub imported: usize,
+    /// すでに同期先フォルダにあった項目。
+    pub already_synced: usize,
+    /// PDF 以外の項目 (フォルダを含む)。
+    pub not_pdf: usize,
+}
+
+impl GoogleDrive {
+    /// Picker で選ばれたファイルを同期先フォルダの直下にコピーする。コピーはこのアプリが作ったファイ
+    /// ルになるので、以降の同期の対象になる。元のファイルは動かさない。
+    pub fn import(&self, file_ids: &[String]) -> Result<ImportReport> {
+        let listing = self.list()?;
+        let synced: HashSet<&str> = listing.entries.iter().map(|e| e.id.as_str()).collect();
+        let mut names: Vec<String> =
+            listing.entries.iter().filter(|e| !e.path.contains('/')).map(|e| e.path.clone()).collect();
+        let mut report = ImportReport::default();
+        for id in file_ids {
+            if synced.contains(id.as_str()) {
+                report.already_synced += 1;
+                continue;
+            }
+            let file: DriveFile = self
+                .send(|http| {
+                    Ok(http.get(format!("{API_URL}/files/{id}")).query(&[("fields", FILE_FIELDS)]).timeout(API_TIMEOUT))
+                })?
+                .json()?;
+            if file.is_folder() || !(file.mime_type == "application/pdf" || file.name.to_lowercase().ends_with(".pdf"))
+            {
+                report.not_pdf += 1;
+                continue;
+            }
+            let name = unique_name(&file.name, &names);
+            let body = json!({ "name": name, "parents": [listing.root] });
+            self.send(|http| {
+                Ok(http
+                    .post(format!("{API_URL}/files/{id}/copy"))
+                    .query(&[("fields", FILE_FIELDS)])
+                    .json(&body)
+                    .timeout(API_TIMEOUT))
+            })?;
+            names.push(name);
+            report.imported += 1;
+        }
+        Ok(report)
+    }
+}
+
+/// `name` がすでに使われていれば `name (2).pdf`、`name (3).pdf` … を返す (拡張子は保つ)。
+fn unique_name(name: &str, existing: &[String]) -> String {
+    if !existing.iter().any(|n| n == name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|n| format!("{stem} ({n}){ext}"))
+        .find(|candidate| !existing.iter().any(|e| e == candidate))
+        .expect("an unused name exists")
+}
+
 impl CloudStorage for GoogleDrive {
     fn list(&self) -> Result<CloudListing> {
         let root = self.root_id()?;
@@ -549,9 +645,26 @@ mod tests {
     }
 
     #[test]
+    fn unique_names() {
+        let existing = vec!["a.pdf".to_string(), "a (2).pdf".to_string()];
+        assert_eq!(unique_name("b.pdf", &existing), "b.pdf");
+        assert_eq!(unique_name("a.pdf", &existing), "a (3).pdf");
+    }
+
+    #[test]
+    fn picker_parameters_are_added_only_when_picking() {
+        let client = OAuthClient { client_id: "id".into(), client_secret: "s".into() };
+        let plain = Authorization::start(client.clone(), false).unwrap();
+        assert!(!plain.url().contains("trigger_onepick"));
+        let pick = Authorization::start(client, true).unwrap();
+        assert!(pick.url().contains("trigger_onepick=true"));
+        assert!(pick.url().contains("mimetypes=application%2Fpdf"));
+    }
+
+    #[test]
     fn authorization_url_uses_pkce_and_loopback() {
-        let auth =
-            Authorization::start(OAuthClient { client_id: "id.apps".into(), client_secret: "s".into() }).unwrap();
+        let auth = Authorization::start(OAuthClient { client_id: "id.apps".into(), client_secret: "s".into() }, false)
+            .unwrap();
         let url = auth.url();
         assert!(url.starts_with(AUTH_URL));
         assert!(url.contains("client_id=id.apps"));
@@ -562,11 +675,13 @@ mod tests {
 
     #[test]
     fn receives_the_authorization_code() {
-        let auth = Authorization::start(OAuthClient::default()).unwrap();
+        let auth = Authorization::start(OAuthClient::default(), true).unwrap();
         let addr = auth.listener.local_addr().unwrap();
         let state = auth.state.secret().clone();
         let browser = std::thread::spawn(move || {
-            for target in ["/favicon.ico".to_string(), format!("/?state={state}&code=4%2Fabc&scope=x")] {
+            for target in
+                ["/favicon.ico".to_string(), format!("/?picked_file_ids=f1%2Cf2&code=4%2Fabc&scope=x&state={state}")]
+            {
                 let mut s = TcpStream::connect(addr).unwrap();
                 write!(s, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
                 let mut reply = String::new();
@@ -577,7 +692,8 @@ mod tests {
         let (first, _) = auth.listener.accept().unwrap();
         assert_eq!(receive_redirect(first, auth.state.secret()).unwrap(), None);
         let (second, _) = auth.listener.accept().unwrap();
-        assert_eq!(receive_redirect(second, auth.state.secret()).unwrap().as_deref(), Some("4/abc"));
+        let redirect = receive_redirect(second, auth.state.secret()).unwrap().unwrap();
+        assert_eq!(redirect, Redirect { code: "4/abc".into(), picked_file_ids: vec!["f1".into(), "f2".into()] });
         browser.join().unwrap();
     }
 }

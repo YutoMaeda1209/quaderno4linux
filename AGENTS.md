@@ -57,6 +57,7 @@ cargo test --workspace
   同期は片方での削除をもう片方に反映するので、モックで試すときは `XDG_STATE_HOME` も一時ディレクトリに向けてください。
 - Google Drive との連携には、ビルド時に環境変数 `QUADERNO_GOOGLE_CLIENT_ID` と `QUADERNO_GOOGLE_CLIENT_SECRET` で埋め込む OAuth クライアント (種類は「デスクトップ アプリ」) を使います。\
   設定せずにビルドすると連携のボタンが無効になります。リリースではリポジトリの同名の secret から渡します。
+  クライアントの Cloud プロジェクトでは、Google Drive API と Google Picker API (「Drive から取り込む」で使う) を有効にしてください。
 
 ## 実装の決まり
 
