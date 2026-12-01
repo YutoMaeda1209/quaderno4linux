@@ -1,18 +1,22 @@
 //! Quaderno4Linux: 富士通 Quaderno のデスクトップ管理アプリ。
 
 mod app;
+mod cloud;
 mod dialogs;
 mod explorer;
 mod settings;
 mod tasks;
 mod update;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 
 use gpui_kit::component::{Theme, TitleBar};
-use gpui_kit::{Anchor, App, AppContext, Bounds, KeyBinding, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    Anchor, App, AppContext, AssetSource, Bounds, KeyBinding, SharedString, WindowBounds, WindowOptions, px, size,
+};
 
 use crate::app::QuadernoApp;
 
@@ -24,7 +28,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let initial_address = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1).cloned());
 
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx: &mut App| {
+    gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         Theme::update(cx, |theme| {
             theme.notification.placement = Anchor::BottomRight;
@@ -54,6 +58,26 @@ fn main() {
         .expect("failed to open the main window");
         cx.activate(true);
     });
+}
+
+// GPUI Component が使うアイコンのほかに、ファイル一覧の同期のマークに使うアイコンを埋め込む。
+gpui_kit::assets::icon_assets!(ExtraIcons, [Tablet, Cloud, CloudOff]);
+
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if let Ok(Some(data)) = gpui_kit::assets::Assets.load(path) {
+            return Ok(Some(data));
+        }
+        ExtraIcons.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        Ok(paths)
+    }
 }
 
 /// `~/.local/state/quaderno4linux/quaderno4linux.log`。起動のたびに上書きする。

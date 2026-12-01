@@ -1,0 +1,582 @@
+//! Google Drive API (v3) を使う [`CloudStorage`] と、そのための OAuth 2.0 の認可。
+//!
+//! API キーでは公開されたファイルしか扱えないので、利用者が Google Cloud で作成した「デスクトップア
+//! プリ」の OAuth クライアントで認可を受ける。認可にはループバックアドレスへのリダイレクトと PKCE を
+//! 使う (<https://developers.google.com/identity/protocols/oauth2/native-app>)。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::Rng;
+use rand::distributions::Alphanumeric;
+use reqwest::blocking::{Body, Client, RequestBuilder, Response};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::{CloudEntry, CloudListing, CloudStorage};
+use crate::client::{Progress, ProgressReader};
+use crate::error::{Error, Result};
+
+const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const API_URL: &str = "https://www.googleapis.com/drive/v3";
+const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3";
+/// 利用者が Drive に入れたファイルも同期するため、アプリが作ったファイルだけを扱える `drive.file` で
+/// はなく、Drive 全体を読み書きできる権限を求める。
+const SCOPE: &str = "https://www.googleapis.com/auth/drive";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime";
+const API_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 利用者が Google Cloud で作成した OAuth クライアント。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OAuthClient {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+/// Google アカウントでの認可。[`Authorization::start`] で受け付けを始め、[`Authorization::url`] を
+/// ブラウザで開いてもらい、[`Authorization::finish`] でリフレッシュトークンを受け取る。
+pub struct Authorization {
+    client: OAuthClient,
+    listener: TcpListener,
+    redirect_uri: String,
+    verifier: String,
+    state: String,
+    url: String,
+}
+
+impl Authorization {
+    pub fn start(client: OAuthClient) -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+        let verifier = random_string(64);
+        let state = random_string(32);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let url = format!(
+            "{AUTH_URL}?{}",
+            encode_query(&[
+                ("client_id", &client.client_id),
+                ("redirect_uri", &redirect_uri),
+                ("response_type", "code"),
+                ("scope", SCOPE),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                // リフレッシュトークンを毎回受け取るため。
+                ("access_type", "offline"),
+                ("prompt", "consent"),
+                ("state", &state),
+            ])
+        );
+        Ok(Self { client, listener, redirect_uri, verifier, state, url })
+    }
+
+    /// ブラウザで開いてもらう URL。
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// ブラウザからのリダイレクトを `timeout` まで待ち、リフレッシュトークンを返す。
+    pub fn finish(self, timeout: Duration) -> Result<String> {
+        self.listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        let code = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Some(code) = receive_redirect(stream, &self.state)? {
+                        break code;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::Cloud(
+                            "時間内に Google アカウントへのアクセスが許可されませんでした".into(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let http = http_client()?;
+        let token = request_token(
+            &http,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("client_id", &self.client.client_id),
+                ("client_secret", &self.client.client_secret),
+                ("redirect_uri", &self.redirect_uri),
+                ("code_verifier", &self.verifier),
+            ],
+        )?;
+        token.refresh_token.ok_or_else(|| Error::Cloud("リフレッシュトークンが返されませんでした".into()))
+    }
+}
+
+/// ブラウザからのリクエストを 1 つ受け取る。認可の結果のリダイレクトなら認可コードを返し、それ以外
+/// (favicon など) なら `None` を返す。
+fn receive_redirect(mut stream: TcpStream, expected_state: &str) -> Result<Option<String>> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.windows(2).any(|w| w == b"\r\n") && buf.len() < 64 * 1024 {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let request = String::from_utf8_lossy(&buf);
+    let target = request.lines().next().and_then(|line| line.split(' ').nth(1)).unwrap_or_default();
+    let Some(query) = target.strip_prefix("/?") else {
+        respond(&mut stream, "404 Not Found", "")?;
+        return Ok(None);
+    };
+    let params: HashMap<String, String> = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (decode_component(k), decode_component(v)))
+        .collect();
+    if params.get("state").map(String::as_str) != Some(expected_state) {
+        respond(&mut stream, "400 Bad Request", "認可の応答が正しくありません。アプリからやり直してください。")?;
+        return Err(Error::Cloud("認可の応答の state が一致しません".into()));
+    }
+    if let Some(error) = params.get("error") {
+        respond(&mut stream, "200 OK", "アクセスが許可されませんでした。このタブを閉じてください。")?;
+        return Err(Error::Cloud(format!("Google アカウントへのアクセスが許可されませんでした ({error})")));
+    }
+    let code = params.get("code").cloned().ok_or_else(|| Error::Cloud("認可コードが返されませんでした".into()))?;
+    respond(&mut stream, "200 OK", "Quaderno4Linux と Google アカウントを連携しました。このタブを閉じてください。")?;
+    Ok(Some(code))
+}
+
+fn respond(stream: &mut TcpStream, status: &str, message: &str) -> Result<()> {
+    let body = format!(
+        "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>Quaderno4Linux</title></head>\
+         <body><p>{message}</p></body></html>"
+    );
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(())
+}
+
+fn decode_component(s: &str) -> String {
+    let s = s.replace('+', " ");
+    urlencoding::decode(&s).map(|c| c.into_owned()).unwrap_or(s)
+}
+
+fn encode_query(params: &[(&str, &str)]) -> String {
+    params.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect::<Vec<_>>().join("&")
+}
+
+fn random_string(len: usize) -> String {
+    rand::thread_rng().sample_iter(&Alphanumeric).take(len).map(char::from).collect()
+}
+
+fn http_client() -> Result<Client> {
+    // 大きなファイルの転送が途中で打ち切られないよう、全体の時間制限はリクエストごとに付ける。
+    Ok(Client::builder()
+        .user_agent(concat!("quaderno4linux/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(None)
+        .build()?)
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenError {
+    error: String,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+fn request_token(http: &Client, form: &[(&str, &str)]) -> Result<TokenResponse> {
+    let resp = http.post(TOKEN_URL).form(form).timeout(API_TIMEOUT).send()?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json()?);
+    }
+    let text = resp.text().unwrap_or_default();
+    let message = match serde_json::from_str::<TokenError>(&text) {
+        // 連携を解除された、OAuth クライアントを削除したなど。
+        Ok(e) if e.error == "invalid_grant" => {
+            "Google アカウントとの連携が無効になりました。連携し直してください".into()
+        }
+        Ok(e) => format!("{} {}", e.error, e.error_description.unwrap_or_default()),
+        Err(_) => format!("{status} {text}"),
+    };
+    Err(Error::Cloud(format!("アクセストークンを取得できません: {}", message.trim())))
+}
+
+/// Drive API が返すファイルの情報。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFile {
+    id: String,
+    name: String,
+    mime_type: String,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    md5_checksum: Option<String>,
+    #[serde(default)]
+    modified_time: Option<String>,
+}
+
+impl DriveFile {
+    fn is_folder(&self) -> bool {
+        self.mime_type == FOLDER_MIME
+    }
+
+    fn into_entry(self, path: String) -> CloudEntry {
+        let is_folder = self.is_folder();
+        let revision =
+            if is_folder { String::new() } else { self.md5_checksum.or(self.modified_time).unwrap_or_default() };
+        CloudEntry { id: self.id, path, is_folder, size: self.size.and_then(|s| s.parse().ok()), revision }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileList {
+    #[serde(default)]
+    files: Vec<DriveFile>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+}
+
+/// Google Drive の `folder` (`/Quaderno` など) を同期先にする。
+pub struct GoogleDrive {
+    http: Client,
+    client: OAuthClient,
+    refresh_token: String,
+    folder: String,
+    access_token: Mutex<Option<(String, Instant)>>,
+    /// 相対パスからフォルダ ID への対応。`""` は同期先フォルダ。
+    folders: Mutex<HashMap<String, String>>,
+}
+
+impl GoogleDrive {
+    pub fn new(client: OAuthClient, refresh_token: String, folder: String) -> Result<Self> {
+        Ok(Self {
+            http: http_client()?,
+            client,
+            refresh_token,
+            folder,
+            access_token: Mutex::new(None),
+            folders: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn access_token(&self) -> Result<String> {
+        let mut cached = self.access_token.lock().unwrap();
+        if let Some((token, expires)) = cached.as_ref()
+            && Instant::now() < *expires
+        {
+            return Ok(token.clone());
+        }
+        let token = request_token(
+            &self.http,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &self.refresh_token),
+                ("client_id", &self.client.client_id),
+                ("client_secret", &self.client.client_secret),
+            ],
+        )?;
+        // 期限の直前に使って拒否されないよう、少し早めに取り直す。
+        let lifetime = Duration::from_secs(token.expires_in.unwrap_or(3600).saturating_sub(60));
+        *cached = Some((token.access_token.clone(), Instant::now() + lifetime));
+        Ok(token.access_token)
+    }
+
+    /// リクエストを送り、アクセストークンが拒否されたら 1 回だけ取り直して送り直す。
+    fn send(&self, build: impl Fn(&Client) -> Result<RequestBuilder>) -> Result<Response> {
+        let resp = build(&self.http)?.bearer_auth(self.access_token()?).send()?;
+        if resp.status().as_u16() != 401 {
+            return check(resp);
+        }
+        *self.access_token.lock().unwrap() = None;
+        check(build(&self.http)?.bearer_auth(self.access_token()?).send()?)
+    }
+
+    fn children(&self, parent_id: &str) -> Result<Vec<DriveFile>> {
+        let q = format!("'{}' in parents and trashed = false", escape_query(parent_id));
+        self.files(&q)
+    }
+
+    fn files(&self, q: &str) -> Result<Vec<DriveFile>> {
+        let fields = format!("nextPageToken,files({FILE_FIELDS})");
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let list: FileList = self
+                .send(|http| {
+                    let mut req = http
+                        .get(format!("{API_URL}/files"))
+                        .query(&[("q", q), ("fields", &fields), ("pageSize", "1000"), ("spaces", "drive")])
+                        .timeout(API_TIMEOUT);
+                    if let Some(token) = &page_token {
+                        req = req.query(&[("pageToken", token)]);
+                    }
+                    Ok(req)
+                })?
+                .json()?;
+            out.extend(list.files);
+            match list.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    fn create_folder_in(&self, parent_id: &str, name: &str) -> Result<DriveFile> {
+        let body = json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent_id] });
+        Ok(self
+            .send(|http| {
+                Ok(http
+                    .post(format!("{API_URL}/files"))
+                    .query(&[("fields", FILE_FIELDS)])
+                    .json(&body)
+                    .timeout(API_TIMEOUT))
+            })?
+            .json()?)
+    }
+
+    /// 同期先フォルダの ID。途中のフォルダがなければ作成する。
+    fn root_id(&self) -> Result<String> {
+        let mut id = "root".to_string();
+        for name in self.folder.split('/').filter(|s| !s.is_empty()) {
+            let q = format!(
+                "'{}' in parents and name = '{}' and mimeType = '{FOLDER_MIME}' and trashed = false",
+                escape_query(&id),
+                escape_query(name)
+            );
+            id = match self.files(&q)?.into_iter().next() {
+                Some(folder) => folder.id,
+                None => self.create_folder_in(&id, name)?.id,
+            };
+        }
+        Ok(id)
+    }
+
+    fn folder_id(&self, path: &str) -> Result<String> {
+        self.folders
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| Error::Cloud(format!("Google Drive にフォルダ {path} が見つかりません")))
+    }
+}
+
+impl CloudStorage for GoogleDrive {
+    fn name(&self) -> &str {
+        "Google Drive"
+    }
+
+    fn list(&self) -> Result<CloudListing> {
+        let root = self.root_id()?;
+        let mut folders = HashMap::from([(String::new(), root.clone())]);
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        let mut queue = VecDeque::from([(root.clone(), String::new())]);
+        while let Some((id, dir)) = queue.pop_front() {
+            for file in self.children(&id)? {
+                // Google ドキュメントなどはダウンロードできない。
+                if file.mime_type.starts_with("application/vnd.google-apps.") && !file.is_folder() {
+                    continue;
+                }
+                let path = if dir.is_empty() { file.name.clone() } else { format!("{dir}/{}", file.name) };
+                // Drive では名前に `/` を使え、同じフォルダに同じ名前の項目を置ける。どちらも端末と対
+                // 応させられない。
+                if file.name.contains('/') || !seen.insert(path.clone()) {
+                    log::warn!("Google Drive の {path} は名前が重複しているか使えない文字を含むため、同期しません");
+                    continue;
+                }
+                if file.is_folder() {
+                    folders.insert(path.clone(), file.id.clone());
+                    queue.push_back((file.id.clone(), path.clone()));
+                }
+                entries.push(file.into_entry(path));
+            }
+        }
+        *self.folders.lock().unwrap() = folders;
+        Ok(CloudListing { root, entries })
+    }
+
+    fn create_folder(&self, path: &str) -> Result<CloudEntry> {
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let file = self.create_folder_in(&self.folder_id(parent)?, name)?;
+        self.folders.lock().unwrap().insert(path.to_string(), file.id.clone());
+        Ok(file.into_entry(path.to_string()))
+    }
+
+    fn upload(
+        &self,
+        local: &Path,
+        path: &str,
+        replace: Option<&CloudEntry>,
+        progress: &Progress,
+    ) -> Result<CloudEntry> {
+        let total = std::fs::metadata(local)?.len();
+        // 大きなファイルも送れるよう、再開可能なアップロードを使う。最初のリクエストでメタデータを送
+        // り、返されたセッションの URL に内容を送る。
+        let params = [("uploadType", "resumable"), ("fields", FILE_FIELDS)];
+        let session = match replace {
+            Some(entry) => self.send(|http| {
+                Ok(http
+                    .patch(format!("{UPLOAD_URL}/files/{}", entry.id))
+                    .query(&params)
+                    .json(&json!({}))
+                    .timeout(API_TIMEOUT))
+            })?,
+            None => {
+                let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                let body = json!({ "name": name, "mimeType": "application/pdf", "parents": [self.folder_id(parent)?] });
+                self.send(|http| {
+                    Ok(http.post(format!("{UPLOAD_URL}/files")).query(&params).json(&body).timeout(API_TIMEOUT))
+                })?
+            }
+        };
+        let session = session
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Error::Cloud("アップロードを開始できません".into()))?
+            .to_string();
+        let file: DriveFile = self
+            .send(|http| {
+                let reader = ProgressReader { inner: File::open(local)?, done: 0, total, progress: progress.clone() };
+                Ok(http
+                    .put(&session)
+                    .header(reqwest::header::CONTENT_TYPE, "application/pdf")
+                    .body(Body::sized(reader, total)))
+            })?
+            .json()?;
+        Ok(file.into_entry(path.to_string()))
+    }
+
+    fn download(&self, entry: &CloudEntry, dest: &Path, progress: &Progress) -> Result<()> {
+        let mut resp =
+            self.send(|http| Ok(http.get(format!("{API_URL}/files/{}", entry.id)).query(&[("alt", "media")])))?;
+        let total = resp.content_length().or(entry.size).unwrap_or(0);
+        let tmp = dest.with_extension("part");
+        let mut out = File::create(&tmp)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut done = 0u64;
+        loop {
+            let n = resp.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            done += n as u64;
+            progress(done, total);
+        }
+        out.flush()?;
+        drop(out);
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    }
+
+    fn delete(&self, entry: &CloudEntry) -> Result<()> {
+        // 完全には削除せず、ゴミ箱に移す。誤って同期しても Drive から戻せる。
+        self.send(|http| {
+            Ok(http
+                .patch(format!("{API_URL}/files/{}", entry.id))
+                .json(&json!({ "trashed": true }))
+                .timeout(API_TIMEOUT))
+        })?;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    error: ApiError,
+}
+
+#[derive(Deserialize)]
+struct ApiError {
+    #[serde(default)]
+    message: String,
+}
+
+fn check(resp: Response) -> Result<Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let text = resp.text().unwrap_or_default();
+    let message = serde_json::from_str::<ApiErrorBody>(&text).map(|b| b.error.message).unwrap_or(text);
+    Err(Error::Cloud(format!("Google Drive API のエラー ({status}): {message}")))
+}
+
+/// Drive の検索クエリの文字列リテラルの中で使えるようにする。
+fn escape_query(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_query_literals() {
+        assert_eq!(escape_query(r"it's a\b"), r"it\'s a\\b");
+    }
+
+    #[test]
+    fn authorization_url_uses_pkce_and_loopback() {
+        let auth =
+            Authorization::start(OAuthClient { client_id: "id.apps".into(), client_secret: "s".into() }).unwrap();
+        let url = auth.url();
+        assert!(url.starts_with(AUTH_URL));
+        assert!(url.contains("client_id=id.apps"));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
+    }
+
+    #[test]
+    fn receives_the_authorization_code() {
+        let auth = Authorization::start(OAuthClient::default()).unwrap();
+        let addr = auth.listener.local_addr().unwrap();
+        let state = auth.state.clone();
+        let browser = std::thread::spawn(move || {
+            for target in ["/favicon.ico".to_string(), format!("/?state={state}&code=4%2Fabc&scope=x")] {
+                let mut s = TcpStream::connect(addr).unwrap();
+                write!(s, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+                let mut reply = String::new();
+                s.read_to_string(&mut reply).unwrap();
+            }
+        });
+        auth.listener.set_nonblocking(false).unwrap();
+        let (first, _) = auth.listener.accept().unwrap();
+        assert_eq!(receive_redirect(first, &auth.state).unwrap(), None);
+        let (second, _) = auth.listener.accept().unwrap();
+        assert_eq!(receive_redirect(second, &auth.state).unwrap().as_deref(), Some("4/abc"));
+        browser.join().unwrap();
+    }
+}

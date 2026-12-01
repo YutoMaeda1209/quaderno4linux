@@ -446,11 +446,12 @@ fn sanitize(name: &str) -> String {
     }
 }
 
-struct ProgressReader<R> {
-    inner: R,
-    done: u64,
-    total: u64,
-    progress: Progress,
+/// 読み込んだバイト数を進捗コールバックに知らせる。
+pub(crate) struct ProgressReader<R> {
+    pub(crate) inner: R,
+    pub(crate) done: u64,
+    pub(crate) total: u64,
+    pub(crate) progress: Progress,
 }
 
 impl<R: Read> Read for ProgressReader<R> {

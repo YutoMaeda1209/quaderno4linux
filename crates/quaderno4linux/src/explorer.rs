@@ -18,10 +18,14 @@ use quaderno_core::{DeviceClient, Entry, format_date, format_size};
 
 use crate::app::actions::*;
 use crate::app::{Clipboard, ClipboardMode, Connection, QuadernoApp, device_status, is_double_click};
+use crate::cloud::{is_cloud_only, presence_marks};
 use crate::tasks::TaskProgress;
 
 impl QuadernoApp {
+    /// 端末の現在のフォルダの項目を一覧に表示する。同期がオンなら、クラウドにだけある項目も加える。
     pub fn set_entries(&mut self, mut entries: Vec<Entry>) {
+        let cloud_only = self.cloud_only_entries(&entries);
+        entries.extend(cloud_only);
         entries.sort_by(|a, b| {
             b.is_folder()
                 .cmp(&a.is_folder())
@@ -38,11 +42,12 @@ impl QuadernoApp {
         self.client().is_some() && self.busy.is_none()
     }
 
+    /// 選択中の端末の項目 (クラウドにだけある項目は端末で操作できないので除く)。
     pub fn selected_entries(&self) -> Vec<Entry> {
-        self.entries.iter().filter(|e| self.selection.contains(&e.entry_id)).cloned().collect()
+        self.entries.iter().filter(|e| self.selection.contains(&e.entry_id) && !is_cloud_only(e)).cloned().collect()
     }
 
-    fn require_client(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<DeviceClient>> {
+    pub fn require_client(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<DeviceClient>> {
         let client = self.client();
         if client.is_none() {
             self.notify_warning("端末に接続していません", window, cx);
@@ -102,7 +107,10 @@ impl QuadernoApp {
 
     fn open_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get(ix).cloned() else { return };
-        if entry.is_folder() {
+        if is_cloud_only(&entry) {
+            let message = format!("「{}」はクラウドにだけあります。同期すると端末に保存されます", entry.entry_name);
+            self.notify_warning(message, window, cx);
+        } else if entry.is_folder() {
             let mut path = self.path.clone();
             path.push((entry.entry_id, entry.entry_name));
             self.navigate(path, window, cx);
@@ -744,20 +752,21 @@ impl TableDelegate for EntryTable {
     fn render_tr(&mut self, row_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> Stateful<Div> {
         let row = div().id(("entry", row_ix));
         let Some(app) = self.app.upgrade() else { return row };
-        let (selected, cut) = {
+        let (selected, dimmed) = {
             let this = app.read(cx);
             match this.entries.get(row_ix) {
                 Some(e) => (
                     this.selection.contains(&e.entry_id),
-                    this.clipboard.as_ref().is_some_and(|c| {
-                        c.mode == ClipboardMode::Cut && c.entries.iter().any(|x| x.entry_id == e.entry_id)
-                    }),
+                    is_cloud_only(e)
+                        || this.clipboard.as_ref().is_some_and(|c| {
+                            c.mode == ClipboardMode::Cut && c.entries.iter().any(|x| x.entry_id == e.entry_id)
+                        }),
                 ),
                 None => (false, false),
             }
         };
         row.when(selected, |el| el.bg(cx.theme().table_active))
-            .when(cut, |el| el.opacity(0.5))
+            .when(dimmed, |el| el.opacity(0.5))
             .on_click(move |ev, window, cx| app.update(cx, |this, cx| this.click_row(row_ix, ev, window, cx)))
     }
 
@@ -768,7 +777,12 @@ impl TableDelegate for EntryTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(e) = self.app.upgrade().and_then(|app| app.read(cx).entries.get(row_ix).cloned()) else {
+        let Some((e, presence)) = self.app.upgrade().and_then(|app| {
+            let this = app.read(cx);
+            let e = this.entries.get(row_ix)?.clone();
+            let presence = this.presence(&e);
+            Some((e, presence))
+        }) else {
             return div().into_any_element();
         };
         let muted = cx.theme().muted_foreground;
@@ -781,6 +795,7 @@ impl TableDelegate for EntryTable {
                     .gap_2()
                     .child(Icon::new(icon).small().text_color(color))
                     .child(div().truncate().child(e.entry_name))
+                    .when_some(presence, |el, (device, cloud)| el.child(presence_marks(row_ix, device, cloud, cx)))
                     .into_any_element()
             }
             1 => div().text_color(muted).child(e.file_size.map(format_size).unwrap_or_default()).into_any_element(),

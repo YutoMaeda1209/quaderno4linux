@@ -15,12 +15,14 @@ use gpui_kit::component::table::TableState;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{ClickEvent, Context, Entity, FocusHandle, Focusable, StyleRefinement, Window, div, prelude::*, px};
 use quaderno_core::bluetooth::{self, BluetoothDevice};
+use quaderno_core::cloud::SyncState;
 use quaderno_core::usb::UsbNetMode;
 use quaderno_core::{
     CredentialStore, Credentials, DeviceAddress, DeviceClient, DiscoveredDevice, Entry, Error, ROOT_FOLDER_ID,
     Registration, Transport, format_size, usb,
 };
 
+use crate::cloud::SyncSettings;
 use crate::explorer::EntryTable;
 use crate::tasks::TaskProgress;
 
@@ -53,7 +55,13 @@ pub mod actions {
 /// 端末との接続の状態。
 pub enum Connection {
     Disconnected,
-    Connected { client: Arc<DeviceClient>, name: String, status: String },
+    /// `device_id` は端末のシリアル番号 (わからなければアドレス)。端末ごとの同期の状態を分けるのに使う。
+    Connected {
+        client: Arc<DeviceClient>,
+        name: String,
+        status: String,
+        device_id: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +107,10 @@ pub struct QuadernoApp {
     pub clipboard: Option<Clipboard>,
     pub table: Entity<TableState<EntryTable>>,
 
+    pub sync_settings: SyncSettings,
+    /// 接続中の端末の、前回の同期の状態。同期がオフなら `None`。
+    pub sync_state: Option<SyncState>,
+
     pub busy: Option<TaskProgress>,
     pub log: Vec<String>,
     /// 次の通知の ID。通知を 1 つずつ消せるようにするため。
@@ -116,6 +128,7 @@ impl QuadernoApp {
                 None
             }
         };
+        let sync_settings = SyncSettings::load(store.dir());
         let focus_handle = cx.focus_handle();
         let app = cx.weak_entity();
         let table = cx.new(|cx| {
@@ -144,6 +157,8 @@ impl QuadernoApp {
             cursor: None,
             clipboard: None,
             table,
+            sync_settings,
+            sync_state: None,
             busy: None,
             log,
             next_toast_id: 0,
@@ -339,18 +354,20 @@ impl QuadernoApp {
                 let info = quaderno_core::device_information(&addr, Duration::from_secs(5)).unwrap_or_default();
                 let client = DeviceClient::connect(addr, credentials)?;
                 let name = info.display_name();
+                let device_id = info.serial_number.clone().unwrap_or_else(|| addr.to_string());
                 let status = device_status(&client);
                 let entries = client.list_root()?;
-                Ok((Arc::new(client), name, status, entries))
+                Ok((Arc::new(client), name, status, device_id, entries))
             },
             move |this, result, window, cx| match result {
-                Ok((client, name, status, entries)) => {
+                Ok((client, name, status, device_id, entries)) => {
                     this.push_log(format!("{name} に接続しました ({addr})"));
                     this.watch_connection(client.clone(), window, cx);
-                    this.connection = Connection::Connected { client, name, status };
+                    this.connection = Connection::Connected { client, name, status, device_id };
                     this.path.truncate(1);
                     this.set_entries(entries);
                     window.focus(&this.focus_handle, cx);
+                    this.sync_after_connect(window, cx);
                 }
                 Err(e) => {
                     if matches!(e.downcast_ref::<Error>(), Some(Error::Auth(_))) {
@@ -377,6 +394,7 @@ impl QuadernoApp {
             cx.background_executor().spawn(async move { bluetooth::disconnect_pan(&dev) }).detach();
         }
         self.connection = Connection::Disconnected;
+        self.sync_state = None;
         self.entries.clear();
         self.selection.clear();
         self.path.truncate(1);
@@ -517,6 +535,7 @@ impl QuadernoApp {
         let busy = self.busy.is_some();
         let connected = matches!(self.connection, Connection::Connected { .. });
         let bluetooth_section = self.render_bluetooth(busy || connected, cx);
+        let sync_section = self.render_sync_section(busy, cx);
         let theme = cx.theme();
 
         let devices = self.devices.iter().enumerate().map(|(i, d)| {
@@ -653,6 +672,7 @@ impl QuadernoApp {
                 ),
             )
             .child(section("devices-section", "見つかった端末").flex_1().min_h_0().child(device_list))
+            .child(section("cloud-sync", "クラウド同期").child(sync_section))
             .child(section("pairing", "ペアリング").child(pairing_status).child(h_flex().child(pair_button)))
     }
 
