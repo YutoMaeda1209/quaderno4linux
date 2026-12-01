@@ -2,7 +2,8 @@
 //!
 //! API キーでは公開されたファイルしか扱えないので、利用者が Google Cloud で作成した「デスクトップア
 //! プリ」の OAuth クライアントで認可を受ける。認可にはループバックアドレスへのリダイレクトと PKCE を
-//! 使う (<https://developers.google.com/identity/protocols/oauth2/native-app>)。
+//! 使う (<https://developers.google.com/identity/protocols/oauth2/native-app>)。OAuth 2.0 の処理は
+//! `oauth2` クレートに任せ、ここではリダイレクトを受け取るだけにする。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -12,17 +13,16 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::Rng;
-use rand::distributions::Alphanumeric;
+use anyhow::{Result, anyhow, bail};
+use oauth2::basic::{BasicClient, BasicErrorResponse, BasicErrorResponseType};
+use oauth2::{
+    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet, EndpointSet, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, RefreshToken, RequestTokenError, Scope, TokenResponse, TokenUrl,
+};
+use quaderno_core::Progress;
 use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-
-use anyhow::{Result, anyhow, bail};
-use quaderno_core::Progress;
 
 use super::storage::{CloudEntry, CloudListing, CloudStorage};
 
@@ -37,6 +37,9 @@ const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime";
 const API_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 認可のエンドポイントとトークンのエンドポイントを設定した OAuth クライアント。
+type GoogleClient = BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
 /// 利用者が Google Cloud で作成した OAuth クライアント。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OAuthClient {
@@ -44,14 +47,22 @@ pub struct OAuthClient {
     pub client_secret: String,
 }
 
+impl OAuthClient {
+    fn build(&self) -> Result<GoogleClient> {
+        Ok(BasicClient::new(ClientId::new(self.client_id.clone()))
+            .set_client_secret(ClientSecret::new(self.client_secret.clone()))
+            .set_auth_uri(AuthUrl::new(AUTH_URL.into())?)
+            .set_token_uri(TokenUrl::new(TOKEN_URL.into())?))
+    }
+}
+
 /// Google アカウントでの認可。[`Authorization::start`] で受け付けを始め、[`Authorization::url`] を
 /// ブラウザで開いてもらい、[`Authorization::finish`] でリフレッシュトークンを受け取る。
 pub struct Authorization {
-    client: OAuthClient,
+    client: GoogleClient,
     listener: TcpListener,
-    redirect_uri: String,
-    verifier: String,
-    state: String,
+    verifier: PkceCodeVerifier,
+    state: CsrfToken,
     url: String,
 }
 
@@ -59,25 +70,17 @@ impl Authorization {
     pub fn start(client: OAuthClient) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-        let verifier = random_string(64);
-        let state = random_string(32);
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let url = format!(
-            "{AUTH_URL}?{}",
-            encode_query(&[
-                ("client_id", &client.client_id),
-                ("redirect_uri", &redirect_uri),
-                ("response_type", "code"),
-                ("scope", SCOPE),
-                ("code_challenge", &challenge),
-                ("code_challenge_method", "S256"),
-                // リフレッシュトークンを毎回受け取るため。
-                ("access_type", "offline"),
-                ("prompt", "consent"),
-                ("state", &state),
-            ])
-        );
-        Ok(Self { client, listener, redirect_uri, verifier, state, url })
+        let client = client.build()?.set_redirect_uri(RedirectUrl::new(redirect_uri)?);
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let (url, state) = client
+            .authorize_url(CsrfToken::new_random)
+            .add_scope(Scope::new(SCOPE.into()))
+            .set_pkce_challenge(challenge)
+            // リフレッシュトークンを毎回受け取るため。
+            .add_extra_param("access_type", "offline")
+            .add_extra_param("prompt", "consent")
+            .url();
+        Ok(Self { client, listener, verifier, state, url: url.into() })
     }
 
     /// ブラウザで開いてもらう URL。
@@ -92,7 +95,7 @@ impl Authorization {
         let code = loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(code) = receive_redirect(stream, &self.state)? {
+                    if let Some(code) = receive_redirect(stream, self.state.secret())? {
                         break code;
                     }
                 }
@@ -105,19 +108,14 @@ impl Authorization {
                 Err(e) => return Err(e.into()),
             }
         };
-        let http = http_client()?;
-        let token = request_token(
-            &http,
-            &[
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("client_id", &self.client.client_id),
-                ("client_secret", &self.client.client_secret),
-                ("redirect_uri", &self.redirect_uri),
-                ("code_verifier", &self.verifier),
-            ],
-        )?;
-        token.refresh_token.ok_or_else(|| anyhow!("リフレッシュトークンが返されませんでした"))
+        let token = self
+            .client
+            .exchange_code(AuthorizationCode::new(code))
+            .set_pkce_verifier(self.verifier)
+            .request(&token_client()?)
+            .map_err(token_error)?;
+        let refresh_token = token.refresh_token().ok_or_else(|| anyhow!("リフレッシュトークンが返されませんでした"))?;
+        Ok(refresh_token.secret().clone())
     }
 }
 
@@ -177,14 +175,7 @@ fn decode_component(s: &str) -> String {
     urlencoding::decode(&s).map(|c| c.into_owned()).unwrap_or(s)
 }
 
-fn encode_query(params: &[(&str, &str)]) -> String {
-    params.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect::<Vec<_>>().join("&")
-}
-
-fn random_string(len: usize) -> String {
-    rand::thread_rng().sample_iter(&Alphanumeric).take(len).map(char::from).collect()
-}
-
+/// Drive API 用のクライアント。
 fn http_client() -> Result<Client> {
     // 大きなファイルの転送が途中で打ち切られないよう、全体の時間制限はリクエストごとに付ける。
     Ok(Client::builder()
@@ -194,38 +185,27 @@ fn http_client() -> Result<Client> {
         .build()?)
 }
 
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<u64>,
-    #[serde(default)]
-    refresh_token: Option<String>,
+/// トークンのエンドポイント用のクライアント。`oauth2` のドキュメントに従い、SSRF を防ぐためリダイレ
+/// クトをたどらない。
+fn token_client() -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent(concat!("quaderno4linux/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(API_TIMEOUT)
+        .build()?)
 }
 
-#[derive(Deserialize)]
-struct TokenError {
-    error: String,
-    #[serde(default)]
-    error_description: Option<String>,
-}
-
-fn request_token(http: &Client, form: &[(&str, &str)]) -> Result<TokenResponse> {
-    let resp = http.post(TOKEN_URL).form(form).timeout(API_TIMEOUT).send()?;
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp.json()?);
-    }
-    let text = resp.text().unwrap_or_default();
-    let message = match serde_json::from_str::<TokenError>(&text) {
+fn token_error<E: std::error::Error + Send + Sync + 'static>(
+    e: RequestTokenError<E, BasicErrorResponse>,
+) -> anyhow::Error {
+    match e {
         // 連携を解除された、OAuth クライアントを削除したなど。
-        Ok(e) if e.error == "invalid_grant" => {
-            "Google アカウントとの連携が無効になりました。連携し直してください".into()
+        RequestTokenError::ServerResponse(r) if *r.error() == BasicErrorResponseType::InvalidGrant => {
+            anyhow!("Google アカウントとの連携が無効になりました。連携し直してください ({r})")
         }
-        Ok(e) => format!("{} {}", e.error, e.error_description.unwrap_or_default()),
-        Err(_) => format!("{status} {text}"),
-    };
-    Err(anyhow!("アクセストークンを取得できません: {}", message.trim()))
+        RequestTokenError::ServerResponse(r) => anyhow!("アクセストークンを取得できません: {r}"),
+        e => anyhow::Error::new(e).context("アクセストークンを取得できません"),
+    }
 }
 
 /// Drive API が返すファイルの情報。
@@ -268,8 +248,9 @@ struct FileList {
 /// Google Drive の `folder` (`/Quaderno` など) を同期先にする。
 pub struct GoogleDrive {
     http: Client,
-    client: OAuthClient,
-    refresh_token: String,
+    oauth: GoogleClient,
+    token_http: Client,
+    refresh_token: RefreshToken,
     folder: String,
     access_token: Mutex<Option<(String, Instant)>>,
     /// 相対パスからフォルダ ID への対応。`""` は同期先フォルダ。
@@ -280,8 +261,9 @@ impl GoogleDrive {
     pub fn new(client: OAuthClient, refresh_token: String, folder: String) -> Result<Self> {
         Ok(Self {
             http: http_client()?,
-            client,
-            refresh_token,
+            oauth: client.build()?,
+            token_http: token_client()?,
+            refresh_token: RefreshToken::new(refresh_token),
             folder,
             access_token: Mutex::new(None),
             folders: Mutex::new(HashMap::new()),
@@ -295,19 +277,13 @@ impl GoogleDrive {
         {
             return Ok(token.clone());
         }
-        let token = request_token(
-            &self.http,
-            &[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", &self.refresh_token),
-                ("client_id", &self.client.client_id),
-                ("client_secret", &self.client.client_secret),
-            ],
-        )?;
+        let token =
+            self.oauth.exchange_refresh_token(&self.refresh_token).request(&self.token_http).map_err(token_error)?;
+        let access_token = token.access_token().secret().clone();
         // 期限の直前に使って拒否されないよう、少し早めに取り直す。
-        let lifetime = Duration::from_secs(token.expires_in.unwrap_or(3600).saturating_sub(60));
-        *cached = Some((token.access_token.clone(), Instant::now() + lifetime));
-        Ok(token.access_token)
+        let lifetime = token.expires_in().unwrap_or(Duration::from_secs(3600)).saturating_sub(Duration::from_secs(60));
+        *cached = Some((access_token.clone(), Instant::now() + lifetime));
+        Ok(access_token)
     }
 
     /// リクエストを送り、アクセストークンが拒否されたら 1 回だけ取り直して送り直す。
@@ -568,6 +544,7 @@ mod tests {
         assert!(url.starts_with(AUTH_URL));
         assert!(url.contains("client_id=id.apps"));
         assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("access_type=offline"));
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
     }
 
@@ -575,7 +552,7 @@ mod tests {
     fn receives_the_authorization_code() {
         let auth = Authorization::start(OAuthClient::default()).unwrap();
         let addr = auth.listener.local_addr().unwrap();
-        let state = auth.state.clone();
+        let state = auth.state.secret().clone();
         let browser = std::thread::spawn(move || {
             for target in ["/favicon.ico".to_string(), format!("/?state={state}&code=4%2Fabc&scope=x")] {
                 let mut s = TcpStream::connect(addr).unwrap();
@@ -586,9 +563,9 @@ mod tests {
         });
         auth.listener.set_nonblocking(false).unwrap();
         let (first, _) = auth.listener.accept().unwrap();
-        assert_eq!(receive_redirect(first, &auth.state).unwrap(), None);
+        assert_eq!(receive_redirect(first, auth.state.secret()).unwrap(), None);
         let (second, _) = auth.listener.accept().unwrap();
-        assert_eq!(receive_redirect(second, &auth.state).unwrap().as_deref(), Some("4/abc"));
+        assert_eq!(receive_redirect(second, auth.state.secret()).unwrap().as_deref(), Some("4/abc"));
         browser.join().unwrap();
     }
 }

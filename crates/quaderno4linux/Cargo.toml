@@ -13,9 +13,7 @@ anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-base64 = "0.22"
-rand = "0.8"
-sha2 = "0.10"
+oauth2 = { version = "5", default-features = false, features = ["reqwest", "reqwest-blocking", "native-tls"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 reqwest.workspace = true
