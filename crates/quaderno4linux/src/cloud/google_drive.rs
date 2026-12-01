@@ -1,8 +1,9 @@
 //! Google Drive API (v3) を使う [`CloudStorage`] と、そのための OAuth 2.0 の認可。
 //!
-//! API キーでは公開されたファイルしか扱えないので、利用者が Google Cloud で作成した「デスクトップア
-//! プリ」の OAuth クライアントで認可を受ける。認可にはループバックアドレスへのリダイレクトと PKCE を
-//! 使う (<https://developers.google.com/identity/protocols/oauth2/native-app>)。OAuth 2.0 の処理は
+//! 利用者が Google アカウントと連携するだけで使えるよう、このアプリの「デスクトップ アプリ」の OAuth
+//! クライアントをビルド時に埋め込む。デスクトップアプリのクライアントシークレットは配布物から取り出せ
+//! るので秘密として扱えず、認可にはループバックアドレスへのリダイレクトと PKCE を使う
+//! (<https://developers.google.com/identity/protocols/oauth2/native-app>)。OAuth 2.0 の処理は
 //! `oauth2` クレートに任せ、ここではリダイレクトを受け取るだけにする。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -30,9 +31,10 @@ const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const API_URL: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3";
-/// 利用者が Drive に入れたファイルも同期するため、アプリが作ったファイルだけを扱える `drive.file` で
-/// はなく、Drive 全体を読み書きできる権限を求める。
-const SCOPE: &str = "https://www.googleapis.com/auth/drive";
+/// このアプリが作ったファイルだけを扱える権限。Drive 全体を読み書きできる `drive` は restricted スコー
+/// プで、一般に公開するには毎年のセキュリティ評価が必要になる。そのため、Drive の画面などで同期先フォ
+/// ルダに直接入れたファイルは見えない。
+const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime";
 const API_TIMEOUT: Duration = Duration::from_secs(60);
@@ -40,7 +42,7 @@ const API_TIMEOUT: Duration = Duration::from_secs(60);
 /// 認可のエンドポイントとトークンのエンドポイントを設定した OAuth クライアント。
 type GoogleClient = BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
-/// 利用者が Google Cloud で作成した OAuth クライアント。
+/// OAuth クライアント。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OAuthClient {
     pub client_id: String,
@@ -48,6 +50,16 @@ pub struct OAuthClient {
 }
 
 impl OAuthClient {
+    /// ビルド時に環境変数 `QUADERNO_GOOGLE_CLIENT_ID` と `QUADERNO_GOOGLE_CLIENT_SECRET` で埋め込んだク
+    /// ライアント。リリースのワークフローが GitHub の secret から渡す。
+    pub fn built_in() -> Option<Self> {
+        let value = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_owned);
+        Some(Self {
+            client_id: value(option_env!("QUADERNO_GOOGLE_CLIENT_ID"))?,
+            client_secret: value(option_env!("QUADERNO_GOOGLE_CLIENT_SECRET"))?,
+        })
+    }
+
     fn build(&self) -> Result<GoogleClient> {
         Ok(BasicClient::new(ClientId::new(self.client_id.clone()))
             .set_client_secret(ClientSecret::new(self.client_secret.clone()))

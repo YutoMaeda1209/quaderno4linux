@@ -36,8 +36,8 @@ use crate::app::{Connection, QuadernoApp};
 
 const SETTINGS_FILE: &str = "sync.json";
 const DEFAULT_FOLDER: &str = "/Quaderno";
-/// Google Cloud コンソールの、OAuth クライアントを作成するページ。
-const GOOGLE_CREDENTIALS_URL: &str = "https://console.cloud.google.com/apis/credentials";
+const NO_BUILT_IN_CLIENT: &str =
+    "このビルドには Google の OAuth クライアントが組み込まれていないため、Google Drive と連携できません";
 /// ブラウザで許可してもらうのを待つ時間。
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -68,8 +68,6 @@ impl Provider {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GoogleDriveSettings {
-    pub client_id: String,
-    pub client_secret: String,
     /// 同期先フォルダ (`/Quaderno`)。
     pub folder: String,
     /// Google アカウントと連携すると受け取る。
@@ -78,12 +76,7 @@ pub struct GoogleDriveSettings {
 
 impl Default for GoogleDriveSettings {
     fn default() -> Self {
-        Self {
-            client_id: String::new(),
-            client_secret: String::new(),
-            folder: DEFAULT_FOLDER.into(),
-            refresh_token: None,
-        }
+        Self { folder: DEFAULT_FOLDER.into(), refresh_token: None }
     }
 }
 
@@ -110,7 +103,7 @@ impl SyncSettings {
         }
     }
 
-    /// クライアントシークレットとトークンを含むので、所有者だけが読めるようにする。
+    /// トークンを含むので、所有者だけが読めるようにする。
     fn save(&self, config_dir: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(config_dir)?;
         let mut f = OpenOptions::new()
@@ -145,7 +138,7 @@ impl SyncSettings {
             Provider::GoogleDrive => {
                 let s = &self.google_drive;
                 let token = s.refresh_token.clone().context("Google アカウントと連携していません")?;
-                let client = OAuthClient { client_id: s.client_id.clone(), client_secret: s.client_secret.clone() };
+                let client = OAuthClient::built_in().context(NO_BUILT_IN_CLIENT)?;
                 Ok(Box::new(GoogleDrive::new(client, token, s.folder.clone())?))
             }
         }
@@ -308,24 +301,14 @@ impl QuadernoApp {
 
     fn save_sync_settings(&mut self, form: &SyncForm, window: &mut Window, cx: &mut Context<Self>) {
         let current = &self.sync_settings;
-        let client_id = form.client_id.read(cx).value().trim().to_string();
-        let client_secret = form.client_secret.read(cx).value().trim().to_string();
-        // 連携は OAuth クライアントごとなので、クライアントを変えたら連携し直してもらう。
-        let refresh_token =
-            if client_id == current.google_drive.client_id && client_secret == current.google_drive.client_secret {
-                current.google_drive.refresh_token.clone()
-            } else {
-                None
-            };
         let new = SyncSettings {
             enabled: *form.enabled.read(cx),
             sync_on_connect: *form.sync_on_connect.read(cx),
             provider: current.provider,
             google_drive: GoogleDriveSettings {
-                client_id,
-                client_secret,
                 folder: normalize_folder(&form.folder.read(cx).value()),
-                refresh_token,
+                // 連携はダイアログのボタンでその場で保存している。
+                refresh_token: current.google_drive.refresh_token.clone(),
             },
         };
         if new == *current {
@@ -343,15 +326,11 @@ impl QuadernoApp {
 
     /// ブラウザで Google アカウントへのアクセスを許可してもらい、受け取ったトークンを保存する。
     fn link_google_account(&mut self, form: &SyncForm, window: &mut Window, cx: &mut Context<Self>) {
-        let client = OAuthClient {
-            client_id: form.client_id.read(cx).value().trim().to_string(),
-            client_secret: form.client_secret.read(cx).value().trim().to_string(),
-        };
-        if client.client_id.is_empty() || client.client_secret.is_empty() {
-            self.notify_warning("クライアント ID とクライアントシークレットを入力してください", window, cx);
+        let Some(client) = OAuthClient::built_in() else {
+            self.notify_warning(NO_BUILT_IN_CLIENT, window, cx);
             return;
-        }
-        let auth = match Authorization::start(client.clone()) {
+        };
+        let auth = match Authorization::start(client) {
             Ok(auth) => auth,
             Err(e) => {
                 self.notify_error("Google アカウントと連携できませんでした", &e, window, cx);
@@ -368,8 +347,6 @@ impl QuadernoApp {
             move |this, result, window, cx| match result {
                 Ok(token) => {
                     let mut settings = this.sync_settings.clone();
-                    settings.google_drive.client_id = client.client_id;
-                    settings.google_drive.client_secret = client.client_secret;
                     settings.google_drive.refresh_token = Some(token);
                     if let Err(e) = settings.save(this.store.dir()) {
                         this.notify_error("同期の設定を保存できませんでした", &e, window, cx);
@@ -513,27 +490,17 @@ fn report_summary(report: &SyncReport) -> String {
 struct SyncForm {
     enabled: Entity<bool>,
     sync_on_connect: Entity<bool>,
-    client_id: Entity<InputState>,
-    client_secret: Entity<InputState>,
     folder: Entity<InputState>,
     linked: Entity<bool>,
 }
 
 impl SyncForm {
     fn new(settings: &SyncSettings, window: &mut Window, cx: &mut Context<QuadernoApp>) -> Self {
-        let s = &settings.google_drive;
-        let mut input = |value: &str, placeholder: &'static str, masked: bool| {
-            let value = value.to_string();
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).masked(masked).default_value(value))
-        };
-        let client_id = input(&s.client_id, "xxxxxxxx.apps.googleusercontent.com", false);
-        let client_secret = input(&s.client_secret, "", true);
-        let folder = input(&s.folder, DEFAULT_FOLDER, false);
+        let folder = settings.google_drive.folder.clone();
+        let folder = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_FOLDER).default_value(folder));
         Self {
             enabled: cx.new(|_| settings.enabled),
             sync_on_connect: cx.new(|_| settings.sync_on_connect),
-            client_id,
-            client_secret,
             folder,
             linked: cx.new(|_| settings.linked()),
         }
@@ -554,34 +521,40 @@ impl SyncForm {
         let linked = *self.linked.read(cx);
         let account = {
             let (view, form) = (view.clone(), self.clone());
+            let available = OAuthClient::built_in().is_some();
             let button = if linked {
                 Button::new("google-unlink").label("連携を解除").small().ghost().on_click(move |_, window, cx| {
                     view.update(cx, |this, cx| this.unlink_google_account(&form, window, cx))
                 })
             } else {
-                Button::new("google-link").label("Google アカウントと連携").small().outline().on_click(
-                    move |_, window, cx| view.update(cx, |this, cx| this.link_google_account(&form, window, cx)),
-                )
+                Button::new("google-link")
+                    .label("Google アカウントと連携")
+                    .small()
+                    .outline()
+                    .disabled(!available)
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.link_google_account(&form, window, cx))
+                    })
             };
             h_flex()
                 .gap_2()
                 .child(div().text_sm().child(if linked { "連携済み" } else { "連携していません" }))
                 .child(button)
         };
-        let console = Button::new("google-console")
-            .label("Google Cloud コンソールを開く")
-            .small()
-            .ghost()
-            .on_click(|_, _, cx| cx.open_url(GOOGLE_CREDENTIALS_URL));
         let note = v_flex()
             .gap_1()
             .text_xs()
             .text_color(muted)
+            .when(OAuthClient::built_in().is_none(), |el| el.child(NO_BUILT_IN_CLIENT))
             .child(
-                "Google Cloud コンソールで Google Drive API を有効にし、種類が「デスクトップ アプリ」の OAuth \
-                 クライアントを作成して、その ID とシークレットを入力してください。",
+                "このアプリが Google Drive に保存したファイルだけを同期します。Drive の画面やほかのアプリで同期先\
+                 フォルダに入れたファイルは同期されません。PC のファイルは、このアプリで端末にアップロードすると、\
+                 次の同期で Drive にも保存されます。",
             )
-            .child(h_flex().child(console));
+            .child(
+                "どちらかで削除したファイルは、もう片方からも削除します。Google Drive ではゴミ箱に移すので、\
+                 Drive のゴミ箱から戻せます。",
+            );
 
         v_flex()
             .gap_3()
@@ -595,15 +568,13 @@ impl SyncForm {
                                 .child(div().text_sm().child("端末の文書を Google Drive と同期する")),
                         ),
                     )
-                    .child(field().label("クライアント ID").child(Input::new(&self.client_id)))
-                    .child(
-                        field().label("クライアントシークレット").child(Input::new(&self.client_secret).mask_toggle()),
-                    )
                     .child(field().label("Google アカウント").child(account))
                     .child(
                         field()
                             .label("同期先フォルダ")
-                            .description("Google Drive のマイドライブからのパス。なければ作成します")
+                            .description(
+                                "Google Drive のマイドライブからのパス。このアプリが作ったフォルダを使い、なければ作成します",
+                            )
                             .child(Input::new(&self.folder)),
                     )
                     .child(
@@ -616,10 +587,6 @@ impl SyncForm {
                     ),
             )
             .child(note)
-            .child(div().text_xs().text_color(muted).child(
-                "どちらかで削除したファイルは、もう片方からも削除します。Google Drive ではゴミ箱に移すので、\
-                 Drive のゴミ箱から戻せます。",
-            ))
             .into_any_element()
     }
 }

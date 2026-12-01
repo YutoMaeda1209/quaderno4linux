@@ -55,6 +55,8 @@ cargo test --workspace
 - ログは `~/.local/state/quaderno4linux/quaderno4linux.log` に出ます (起動ごとに上書き)。
 - クラウド同期の前回の状態は `~/.local/state/quaderno4linux/sync/` に、端末と同期先ごとに保存されます。\
   同期は片方での削除をもう片方に反映するので、モックで試すときは `XDG_STATE_HOME` も一時ディレクトリに向けてください。
+- Google Drive との連携には、ビルド時に環境変数 `QUADERNO_GOOGLE_CLIENT_ID` と `QUADERNO_GOOGLE_CLIENT_SECRET` で埋め込む OAuth クライアント (種類は「デスクトップ アプリ」) を使います。\
+  設定せずにビルドすると連携のボタンが無効になります。リリースではリポジトリの同名の secret から渡します。
 
 ## 実装の決まり
 
