@@ -11,14 +11,14 @@ use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    App, ClickEvent, Context, Div, ExternalPaths, PathPromptOptions, SharedString, Stateful, WeakEntity, Window, div,
-    prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, ExternalPaths, PathPromptOptions, SharedString, Stateful, WeakEntity,
+    Window, div, prelude::*, px,
 };
 use quaderno_core::{DeviceClient, Entry, format_date, format_size};
 
 use crate::app::actions::*;
 use crate::app::{Clipboard, ClipboardMode, Connection, QuadernoApp, device_status, is_double_click};
-use crate::cloud::presence_marks;
+use crate::cloud::{SyncMarks, sync_marks};
 use crate::tasks::TaskProgress;
 
 impl QuadernoApp {
@@ -788,15 +788,16 @@ impl TableDelegate for EntryTable {
             let item = this.cloud_only.get(row_ix - this.entries.len()).cloned();
             return match (col_ix, item) {
                 (0, Some(item)) => {
-                    name_cell(row_ix, &item.name, item.is_folder, Some((false, true)), cx).into_any_element()
+                    let marks = this.sync_marks(&item.name, false);
+                    name_cell(row_ix, &item.name, item.is_folder, marks, &app, cx).into_any_element()
                 }
                 _ => div().into_any_element(),
             };
         };
-        let presence = this.on_cloud(&e).map(|cloud| (true, cloud));
+        let marks = this.sync_marks(&e.entry_name, true);
         let muted = cx.theme().muted_foreground;
         match col_ix {
-            0 => name_cell(row_ix, &e.entry_name, e.is_folder(), presence, cx).into_any_element(),
+            0 => name_cell(row_ix, &e.entry_name, e.is_folder(), marks, &app, cx).into_any_element(),
             1 => div().text_color(muted).child(e.file_size.map(format_size).unwrap_or_default()).into_any_element(),
             2 => div()
                 .text_color(muted)
@@ -827,8 +828,15 @@ impl TableDelegate for EntryTable {
     }
 }
 
-/// 名前の列。同期がオンなら、端末とクラウドのそれぞれにあるか (`presence`) のマークも表示する。
-fn name_cell(row_ix: usize, name: &str, is_folder: bool, presence: Option<(bool, bool)>, cx: &App) -> impl IntoElement {
+/// 名前の列。同期がオンなら、同期の状態のマークとスイッチも表示する。
+fn name_cell(
+    row_ix: usize,
+    name: &str,
+    is_folder: bool,
+    marks: Option<SyncMarks>,
+    app: &Entity<QuadernoApp>,
+    cx: &App,
+) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
     let (icon, color) = if is_folder { (IconName::Folder, cx.theme().primary) } else { (IconName::File, muted) };
     h_flex()
@@ -836,7 +844,7 @@ fn name_cell(row_ix: usize, name: &str, is_folder: bool, presence: Option<(bool,
         .gap_2()
         .child(Icon::new(icon).small().text_color(color))
         .child(div().truncate().child(name.to_string()))
-        .when_some(presence, |el, (device, cloud)| el.child(presence_marks(row_ix, device, cloud, cx)))
+        .when_some(marks, |el, marks| el.child(sync_marks(row_ix, name, marks, app.clone(), cx)))
 }
 
 /// `name` を返す。すでに使われていれば `name (コピー)`、`name (コピー 2)` … を返す (拡張子は保つ)。

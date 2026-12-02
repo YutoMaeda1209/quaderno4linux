@@ -207,10 +207,39 @@ impl QuadernoApp {
         };
     }
 
-    /// 端末の項目がクラウドにもあるか。同期がオフなら `None`。
-    pub fn on_cloud(&self, entry: &Entry) -> Option<bool> {
+    /// 現在のフォルダの `name` の、一覧に表示する同期の状態。同期がオフなら `None`。
+    pub fn sync_marks(&self, name: &str, on_device: bool) -> Option<SyncMarks> {
         let state = self.sync_state.as_ref()?;
-        Some(state.cloud.contains_key(&self.relative_path(&entry.entry_name)))
+        let path = self.relative_path(name);
+        let dir = self.current_relative_path();
+        Some(SyncMarks {
+            device: on_device,
+            cloud: state.cloud.contains_key(&path),
+            included: !state.is_excluded(&path),
+            folder_excluded: !dir.is_empty() && state.is_excluded(&dir),
+        })
+    }
+
+    /// 現在のフォルダの `name` を同期するかを切り替え、すぐに保存する。
+    pub fn set_sync_included(&mut self, name: &str, included: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 同期中に変えると、同期の終わりに保存する状態で上書きされてしまう。
+        if self.busy.is_some() {
+            self.notify_warning("別の処理を実行中です。完了までお待ちください", window, cx);
+            return;
+        }
+        let Connection::Connected { device_id, .. } = &self.connection else { return };
+        let Some(state_path) = self.sync_settings.state_path(device_id) else { return };
+        let path = self.relative_path(name);
+        let Some(state) = self.sync_state.as_mut() else { return };
+        if included {
+            state.excluded.remove(&path);
+        } else {
+            state.excluded.insert(path);
+        }
+        if let Err(e) = state.save(&state_path) {
+            self.notify_error("同期の設定を保存できませんでした", &e, window, cx);
+        }
+        cx.notify();
     }
 
     /// 接続した直後に、設定に従って同期する。
@@ -222,7 +251,24 @@ impl QuadernoApp {
         }
     }
 
+    /// 同期する。片方で削除された項目は、もう片方に残す。
     pub fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_sync(false, window, cx);
+    }
+
+    /// 確認してから、削除も含めて同期する。
+    pub fn sync_with_deletions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let message = format!(
+            "前回の同期のあと端末で削除した項目を {provider} から削除し、{provider} で削除した項目を端末から削除します。\
+             {provider} から削除した項目はゴミ箱から戻せますが、端末から削除した項目は元に戻せません。",
+            provider = self.sync_settings.provider.label()
+        );
+        self.confirm("削除も同期", message, "同期", true, window, cx, |this, window, cx| {
+            this.run_sync(true, window, cx)
+        });
+    }
+
+    fn run_sync(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.require_client(window, cx) else { return };
         if !self.sync_settings.ready() {
             let message = format!(
@@ -238,8 +284,9 @@ impl QuadernoApp {
             self.notify_error("同期できません", "同期の状態の保存先を決められません", window, cx);
             return;
         };
+        let label = if delete { "削除も含めて同期しています" } else { "同期しています" };
         self.run_task(
-            format!("{} と同期しています", settings.provider.label()),
+            format!("{} と{label}", settings.provider.label()),
             window,
             cx,
             move |progress| {
@@ -249,7 +296,7 @@ impl QuadernoApp {
                     let progress = progress.clone();
                     move |d: String| progress.set_detail(d)
                 };
-                let result = sync::sync(&client, storage.as_ref(), &mut state, &detail, &progress.callback());
+                let result = sync::sync(&client, storage.as_ref(), &mut state, delete, &detail, &progress.callback());
                 // 失敗しても、それまでに同期できた分を残す。
                 state.save(&state_path).context("同期の状態を保存できません")?;
                 Ok((result?, state))
@@ -497,7 +544,6 @@ impl QuadernoApp {
         v_flex()
             .gap_2()
             .child(div().text_xs().text_color(theme.muted_foreground).child(status))
-            .child(h_flex().child(import))
             .child(
                 h_flex()
                     .gap_2()
@@ -505,26 +551,81 @@ impl QuadernoApp {
                         Button::new("sync-now")
                             .label("今すぐ同期")
                             .icon(IconName::RefreshCw)
+                            .tooltip("片方で削除した項目は、もう片方に残します")
                             .small()
                             .outline()
                             .disabled(!can_sync)
                             .on_click(cx.listener(|this, _, window, cx| this.sync_now(window, cx))),
                     )
                     .child(
-                        Button::new("sync-settings")
-                            .label("設定")
-                            .icon(IconName::Settings)
+                        Button::new("sync-with-deletions")
+                            .label("削除も同期")
+                            .tooltip("片方で削除した項目を、もう片方からも削除します")
                             .small()
                             .ghost()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.open_sync_settings(window, cx))),
+                            .disabled(!can_sync)
+                            .on_click(cx.listener(|this, _, window, cx| this.sync_with_deletions(window, cx))),
                     ),
+            )
+            .child(
+                h_flex().gap_2().child(import).child(
+                    Button::new("sync-settings")
+                        .label("設定")
+                        .icon(IconName::Settings)
+                        .small()
+                        .ghost()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_sync_settings(window, cx))),
+                ),
             )
     }
 }
 
-/// 名前の横に表示する、端末とクラウドのそれぞれに項目があるかを示すマーク。
-pub fn presence_marks(row_ix: usize, device: bool, cloud: bool, cx: &App) -> impl IntoElement + use<> {
+/// 一覧に表示する、項目の同期の状態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncMarks {
+    pub device: bool,
+    pub cloud: bool,
+    /// 同期する項目か (その項目か、それを含むフォルダが同期しない設定になっていなければ `true`)。
+    pub included: bool,
+    /// 現在のフォルダが同期しない設定になっている。中の項目は個別に切り替えられない。
+    pub folder_excluded: bool,
+}
+
+/// 名前の横に表示する、端末とクラウドのそれぞれに項目があるかを示すマークと、同期するかを切り替え
+/// るスイッチ。
+pub fn sync_marks(
+    row_ix: usize,
+    name: &str,
+    marks: SyncMarks,
+    app: Entity<QuadernoApp>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let busy = app.read(cx).busy.is_some();
+    let name = name.to_string();
+    let tooltip = if marks.folder_excluded {
+        "フォルダごと同期しない設定です"
+    } else if marks.included {
+        "同期します。オフにすると、この項目を同期しません"
+    } else {
+        "同期しません。オンにすると、この項目を同期します"
+    };
+    let toggle = Switch::new(("sync-included", row_ix))
+        .checked(marks.included)
+        .small()
+        .tooltip(tooltip)
+        .disabled(busy || marks.folder_excluded)
+        .on_click(move |checked, window, cx| {
+            // 行のクリック (選択) として扱わない。
+            cx.stop_propagation();
+            let included = *checked;
+            app.update(cx, |this, cx| this.set_sync_included(&name, included, window, cx));
+        });
+    h_flex().flex_shrink_0().gap_2().child(presence_marks(row_ix, marks.device, marks.cloud, cx)).child(toggle)
+}
+
+/// 端末とクラウドのそれぞれに項目があるかを示すマーク。
+fn presence_marks(row_ix: usize, device: bool, cloud: bool, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let mark = |id: &'static str, icon: gpui_kit::assets::IconName, present: bool, place: &'static str| {
         let tooltip = format!("{place}に{}", if present { "あります" } else { "ありません" });
@@ -651,8 +752,9 @@ impl SyncForm {
                  PDF は、サイドバーの「Drive から取り込む」で選ぶと、同期先フォルダにコピーして同期します。",
             )
             .child(
-                "どちらかで削除したファイルは、もう片方からも削除します。Google Drive ではゴミ箱に移すので、\
-                 Drive のゴミ箱から戻せます。",
+                "「今すぐ同期」では、片方で削除した項目をもう片方に残します。もう片方からも削除するときは\
+                 「削除も同期」を使ってください。Google Drive から削除した項目はゴミ箱に移すので、Drive のゴミ箱\
+                 から戻せます。ファイル一覧のスイッチで、項目ごとに同期するかを切り替えられます。",
             );
 
         v_flex()

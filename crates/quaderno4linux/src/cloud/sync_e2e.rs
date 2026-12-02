@@ -103,7 +103,12 @@ impl CloudStorage for MemoryCloud {
 }
 
 fn run(client: &DeviceClient, cloud: &MemoryCloud, state: &mut SyncState) -> SyncReport {
-    sync(client, cloud, state, &|_| {}, &no_progress()).expect("sync")
+    sync(client, cloud, state, false, &|_| {}, &no_progress()).expect("sync")
+}
+
+/// 削除も同期する。
+fn run_with_deletions(client: &DeviceClient, cloud: &MemoryCloud, state: &mut SyncState) -> SyncReport {
+    sync(client, cloud, state, true, &|_| {}, &no_progress()).expect("sync")
 }
 
 fn device_files(device: &MockDevice) -> BTreeMap<String, Vec<u8>> {
@@ -147,13 +152,19 @@ fn two_way_sync() {
     assert_eq!(state.cloud.get("B"), Some(&true));
     assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
 
-    // クラウドでの変更を端末に、端末での削除をクラウドに反映する。
+    // クラウドでの変更は端末に反映する。端末での削除は、通常はクラウドに反映せず、端末にも戻さない。
     cloud.put("c.pdf", b"cloud-c v2");
     let d = client.resolve_path("Document/d.pdf").unwrap();
     client.delete(&d).unwrap();
     let report = run(&client, &cloud, &mut state);
-    assert_eq!((report.downloaded, report.deleted_on_cloud), (1, 1));
+    assert_eq!((report.downloaded, report.deleted_on_cloud), (1, 0));
     assert_eq!(device_files(&device)["c.pdf"], b"cloud-c v2");
+    assert!(cloud.files().contains_key("d.pdf"));
+    assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
+    assert!(!device_files(&device).contains_key("d.pdf"));
+    // 削除も同期すると、クラウドからも削除する。
+    let report = run_with_deletions(&client, &cloud, &mut state);
+    assert_eq!(report.deleted_on_cloud, 1);
     assert!(!cloud.files().contains_key("d.pdf"));
 
     // 両方で変更したファイルは両方の版を残す。
@@ -175,11 +186,28 @@ fn two_way_sync() {
     assert_eq!(cloud.files(), with_notes);
     assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
 
-    // クラウドでフォルダごと削除すると、端末からも削除する。
+    // クラウドでフォルダごと削除しても、通常は端末に残し、クラウドにも戻さない。
     cloud.delete(&cloud.entry("B")).unwrap();
-    let report = run(&client, &cloud, &mut state);
+    assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
+    assert!(device_files(&device).contains_key("B/y.pdf"));
+    assert!(!cloud.items.lock().unwrap().contains_key("B"));
+    // 削除も同期すると、端末からも削除する。
+    let report = run_with_deletions(&client, &cloud, &mut state);
     assert_eq!(report.deleted_on_device, 1);
     assert!(!device.folders().contains(&"Document/B".to_string()));
+
+    // 同期しないことにしたフォルダは、中の追加も変更も反映しない。戻すと反映する。
+    state.excluded.insert("A".into());
+    device.add_document(&a, "new.pdf", b"dev-new");
+    cloud.put("A/x.pdf", b"cloud-x v3");
+    assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
+    assert_eq!(device_files(&device)["A/x.pdf"], b"dev-x v2");
+    assert!(!cloud.files().contains_key("A/new.pdf"));
+    state.excluded.clear();
+    let report = run(&client, &cloud, &mut state);
+    assert_eq!((report.uploaded, report.downloaded, report.conflicts), (1, 1, 0));
+    assert_eq!(device_files(&device)["A/x.pdf"], b"cloud-x v3");
+    assert_eq!(cloud.files()["A/new.pdf"], b"dev-new");
 
     // 同期先が変わったら、前回の状態を使わない (端末のファイルを削除しない)。
     let other = MemoryCloud::default();
@@ -187,5 +215,5 @@ fn two_way_sync() {
     moved.root = "elsewhere".into();
     let report = run(&client, &other, &mut moved);
     assert_eq!(report.deleted_on_device, 0);
-    assert_eq!(report.uploaded, 3);
+    assert_eq!(report.uploaded, 4);
 }
