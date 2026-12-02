@@ -1,19 +1,21 @@
-//! 端末とクラウドストレージの双方向同期。
+//! 端末とクラウドストレージの同期。クラウドを端末の保管庫として使う。
 //!
 //! 前回の同期のあと両方にあった項目を [`SyncState`] に記録しておき、今回の一覧と比べて、どちらで追
-//! 加、変更、削除されたかを判断する。
+//! 加、変更されたかを判断する。
 //!
 //! * 片方だけで追加または変更されたファイルは、もう片方に反映する。
 //! * 両方で変更されたファイルは両方の版を残す。クラウドの版は `名前 (クラウド).pdf` として両方に保
 //!   存し、元の名前のファイルは端末の版にする。
-//! * 片方で削除された項目は、通常はもう片方に残し、削除された側にも戻さない。削除も同期するとき
-//!   ([`sync`] の `delete`) だけ、もう片方でも削除する。ただし、もう片方で変更されていれば削除せずに
-//!   戻す。
+//! * 削除はどちらにも反映しない。端末で削除した項目はクラウドに残り (バックアップ)、クラウドで削除し
+//!   た項目は端末に残る。削除された側に自動で戻すこともしない。端末に戻すときは、利用者が選んで
+//!   [`SyncState::restore`] する。
+//! * 端末で名前を変えたり移動したりした項目は、端末の文書 ID で追いかけ、クラウドでも名前の変更や移
+//!   動として反映する (古い名前のまま重複して残らないようにする)。
 //! * 利用者が同期しないことにした項目 ([`SyncState::excluded`]) とその中身は、どちらにも反映しない。
 //! * 端末で扱えるのは PDF だけなので、クラウドの PDF 以外のファイルは無視する。
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -30,6 +32,9 @@ pub struct SyncedItem {
     pub is_folder: bool,
     pub device: String,
     pub cloud: String,
+    /// 端末の文書 (フォルダ) ID。名前の変更や移動を見つけるのに使う。
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 /// 前回の同期の状態。端末と同期先の組み合わせごとに保存する。
@@ -41,7 +46,7 @@ pub struct SyncState {
     /// 最後にすべての項目を同期できた日時 (UTC の ISO 8601)。
     #[serde(default)]
     pub last_synced: Option<String>,
-    /// 相対パスごとの、前回の同期のあと両方にあった項目。
+    /// 相対パスごとの、前回の同期のあと両方にあった項目。片方で削除されたまま残した項目も含む。
     #[serde(default)]
     pub synced: BTreeMap<String, SyncedItem>,
     /// 前回の同期のあとクラウドにあった項目 (相対パスと、フォルダかどうか)。ファイル一覧に表示する。
@@ -67,6 +72,18 @@ impl SyncState {
         is_excluded(&self.excluded, path)
     }
 
+    /// クラウドにあり、端末から削除した項目 (同期したあと端末で削除した項目) なら `true`。
+    pub fn deleted_on_device(&self, path: &str) -> bool {
+        self.cloud.contains_key(path) && self.synced.contains_key(path)
+    }
+
+    /// 端末から削除した項目 `path` (フォルダならその中身も) を、次の同期で端末に戻すようにする。前回の
+    /// 同期の記録を消すと、クラウドにだけある新しい項目として端末にダウンロードされる。
+    pub fn restore(&mut self, path: &str) {
+        self.synced.retain(|p, _| !is_within(p, path));
+        self.excluded.retain(|e| !is_within(e, path) && !is_within(path, e));
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -84,8 +101,8 @@ impl SyncState {
 pub struct SyncReport {
     pub uploaded: usize,
     pub downloaded: usize,
-    pub deleted_on_device: usize,
-    pub deleted_on_cloud: usize,
+    /// クラウドでも名前を変えたり移動したりした項目。
+    pub moved: usize,
     pub conflicts: usize,
     /// 同期しなかった項目 (片方ではフォルダ、もう片方ではファイルになっているなど)。
     pub skipped: Vec<String>,
@@ -96,18 +113,39 @@ pub fn device_path(entry: &Entry) -> Option<&str> {
     entry.entry_path.split_once('/').map(|(_, rest)| rest)
 }
 
-fn is_excluded(excluded: &BTreeSet<String>, path: &str) -> bool {
-    excluded.iter().any(|e| path == e || path.strip_prefix(e.as_str()).is_some_and(|rest| rest.starts_with('/')))
+/// `path` が `folder` そのものか、その中にあれば `true`。
+fn is_within(path: &str, folder: &str) -> bool {
+    path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// 端末とクラウドを同期する。`delete` なら、片方で削除された項目をもう片方でも削除する。`state` は前
-/// 回の同期の状態で、同期のあとの状態に更新する。途中で失敗しても、それまでに同期できた項目は
-/// `state` に反映する。
+fn is_excluded(excluded: &BTreeSet<String>, path: &str) -> bool {
+    excluded.iter().any(|e| is_within(path, e))
+}
+
+/// `path` が `from` の中にあれば、`from` を `to` に置き換えたパスを返す。
+fn moved_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path == from {
+        Some(to.to_string())
+    } else {
+        path.strip_prefix(from).filter(|rest| rest.starts_with('/')).map(|rest| format!("{to}{rest}"))
+    }
+}
+
+/// `map` のキーのうち `from` の中にあるものを `to` の中に移す。
+fn move_keys<V>(map: &mut BTreeMap<String, V>, from: &str, to: &str) {
+    let keys: Vec<String> = map.keys().filter(|k| is_within(k, from)).cloned().collect();
+    for key in keys {
+        let value = map.remove(&key).expect("the key exists");
+        map.insert(moved_path(&key, from, to).expect("the key is within `from`"), value);
+    }
+}
+
+/// 端末とクラウドを同期する。`state` は前回の同期の状態で、同期のあとの状態に更新する。途中で失敗
+/// しても、それまでに同期できた項目は `state` に反映する。
 pub fn sync(
     device: &DeviceClient,
     cloud: &dyn CloudStorage,
     state: &mut SyncState,
-    delete: bool,
     detail: &dyn Fn(String),
     progress: &Progress,
 ) -> Result<SyncReport> {
@@ -115,8 +153,8 @@ pub fn sync(
     let mut dev = DeviceSide::load(device)?;
     let listing = cloud.list()?;
     if listing.root != state.root {
-        // 同期先が変わった (Drive のフォルダを作り直した、別のアカウントにしたなど)。前回の状態のま
-        // まだと、新しい同期先にないファイルを端末から削除してしまう。
+        // 同期先が変わった (Drive のフォルダを作り直した、別のアカウントにしたなど)。前回の状態は使
+        // えない。
         state.synced.clear();
         state.root = listing.root.clone();
     }
@@ -124,7 +162,7 @@ pub fn sync(
     let included = |nodes: BTreeMap<String, Node>| -> BTreeMap<String, Node> {
         nodes.into_iter().filter(|(p, _)| !state.is_excluded(p)).collect()
     };
-    let plan = plan(&included(dev.nodes()), &included(cl.nodes()), &state.synced, delete);
+    let plan = plan(&included(dev.nodes()), &included(cl.nodes()), &state.synced);
 
     let work = WorkDir::new()?;
     let mut report = SyncReport { skipped: plan.skipped, ..Default::default() };
@@ -134,7 +172,7 @@ pub fn sync(
         detail(action.describe());
         let mut ctx = Apply { device, cloud, dev: &mut dev, cl: &mut cl, work: &work, progress };
         if let Err(e) = ctx.apply(action, &mut report) {
-            failed.extend(plan.actions[i..].iter().map(|a| a.path().to_string()));
+            failed.extend(plan.actions[i..].iter().flat_map(|a| a.paths()).map(str::to_owned));
             result = Err(e);
             break;
         }
@@ -159,29 +197,52 @@ struct Node {
     is_folder: bool,
     revision: String,
     size: Option<u64>,
+    /// 端末の文書 (フォルダ) ID。クラウドの項目では `None`。
+    device_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     CreateCloudFolder(String),
     CreateDeviceFolder(String),
-    Upload { path: String, replace: bool },
-    Download { path: String, replace: bool },
+    /// 端末で名前を変えたり移動したりした項目を、クラウドでも同じようにする。
+    MoveOnCloud {
+        from: String,
+        to: String,
+    },
+    Upload {
+        path: String,
+        replace: bool,
+    },
+    Download {
+        path: String,
+        replace: bool,
+    },
     Conflict(String),
-    DeleteOnDevice(String),
-    DeleteOnCloud(String),
 }
 
 impl Action {
-    fn path(&self) -> &str {
+    /// 操作の対象のパス。
+    fn paths(&self) -> Vec<&str> {
+        match self {
+            Action::CreateCloudFolder(p)
+            | Action::CreateDeviceFolder(p)
+            | Action::Upload { path: p, .. }
+            | Action::Download { path: p, .. }
+            | Action::Conflict(p) => vec![p],
+            Action::MoveOnCloud { from, to } => vec![from, to],
+        }
+    }
+
+    /// 操作のあとに項目がある場所。
+    fn target(&self) -> &str {
         match self {
             Action::CreateCloudFolder(p)
             | Action::CreateDeviceFolder(p)
             | Action::Upload { path: p, .. }
             | Action::Download { path: p, .. }
             | Action::Conflict(p)
-            | Action::DeleteOnDevice(p)
-            | Action::DeleteOnCloud(p) => p,
+            | Action::MoveOnCloud { to: p, .. } => p,
         }
     }
 
@@ -189,11 +250,10 @@ impl Action {
         match self {
             Action::CreateCloudFolder(p) => format!("クラウドにフォルダを作成しています: {p}"),
             Action::CreateDeviceFolder(p) => format!("端末にフォルダを作成しています: {p}"),
+            Action::MoveOnCloud { from, to } => format!("クラウドで名前を変更しています: {from} → {to}"),
             Action::Upload { path, .. } => format!("アップロードしています: {path}"),
             Action::Download { path, .. } => format!("ダウンロードしています: {path}"),
             Action::Conflict(p) => format!("両方で変更されたファイルを保存しています: {p}"),
-            Action::DeleteOnDevice(p) => format!("端末から削除しています: {p}"),
-            Action::DeleteOnCloud(p) => format!("クラウドから削除しています: {p}"),
         }
     }
 }
@@ -203,22 +263,40 @@ struct Plan {
     skipped: Vec<String>,
 }
 
-/// 前回の同期の状態 `synced` と今の一覧を比べて、行う操作を決める。`delete` なら削除も反映する。操
-/// 作の順番は、フォルダの作成 (浅い順)、ファイルの転送、ファイルの削除、フォルダの削除 (深い順)。
+/// 前回の同期の状態 `synced` と今の一覧を比べて、行う操作を決める。操作の順番は、フォルダの作成と
+/// 名前の変更・移動 (行き先の浅い順)、ファイルの転送。
 fn plan(
     device: &BTreeMap<String, Node>,
     cloud: &BTreeMap<String, Node>,
     synced: &BTreeMap<String, SyncedItem>,
-    delete: bool,
 ) -> Plan {
+    // 端末で名前を変えたり移動したりした項目を見つけ、クラウドの一覧と前回の状態をその行き先に移して
+    // から比べる。フォルダを移したときは中身も一緒に移るので、浅い項目から見る。
+    let mut cloud = cloud.clone();
+    let mut synced = synced.clone();
+    let mut moves = Vec::new();
+    let device_paths: HashMap<&str, &str> =
+        device.iter().filter_map(|(p, n)| Some((n.device_id.as_deref()?, p.as_str()))).collect();
+    let old_paths: Vec<String> = synced.keys().cloned().collect();
+    for old in old_paths {
+        let Some(item) = synced.get(&old) else { continue };
+        let Some(&new) = item.device_id.as_deref().and_then(|id| device_paths.get(id)) else { continue };
+        let movable = new != old
+            && !device.contains_key(&old)
+            && cloud.get(&old).is_some_and(|c| c.is_folder == item.is_folder)
+            && !cloud.contains_key(new)
+            && !synced.contains_key(new);
+        if movable {
+            move_keys(&mut cloud, &old, new);
+            move_keys(&mut synced, &old, new);
+            moves.push(Action::MoveOnCloud { from: old, to: new.to_string() });
+        }
+    }
+
     let paths: BTreeSet<&str> = device.keys().chain(cloud.keys()).map(String::as_str).collect();
     let mut creates = Vec::new();
     let mut transfers = Vec::new();
-    let mut file_deletes = Vec::new();
-    let mut folder_deletes = Vec::new();
     let mut skipped = Vec::new();
-    let mut deleted_on_device: BTreeSet<&str> = BTreeSet::new();
-    let mut deleted_on_cloud: BTreeSet<&str> = BTreeSet::new();
 
     for &p in &paths {
         let (d, c) = (device.get(p), cloud.get(p));
@@ -246,72 +324,39 @@ fn plan(
                 (false, true) => transfers.push(Action::Download { path, replace: true }),
                 (true, true) => transfers.push(Action::Conflict(path)),
             },
-            // 前回の同期のあとクラウドで削除された。削除を同期しないときは、端末に残すだけにする。
-            (Some(_), None, Some(_)) if !delete => {}
-            (Some(d), None, Some(s)) if d.revision == s.device => {
-                deleted_on_device.insert(p);
-                file_deletes.push(Action::DeleteOnDevice(path));
-            }
-            (Some(_), None, _) => transfers.push(Action::Upload { path, replace: false }),
-            (None, Some(_), Some(_)) if !delete => {}
-            (None, Some(c), Some(s)) if c.revision == s.cloud => {
-                deleted_on_cloud.insert(p);
-                file_deletes.push(Action::DeleteOnCloud(path));
-            }
-            (None, Some(_), _) => transfers.push(Action::Download { path, replace: false }),
+            // 前回の同期のあと片方で削除された。もう片方に残すだけにする。
+            (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {}
+            (Some(_), None, None) => transfers.push(Action::Upload { path, replace: false }),
+            (None, Some(_), None) => transfers.push(Action::Download { path, replace: false }),
             (None, None, _) => {}
         }
     }
 
-    // 中のフォルダを先に決めるため、深い順に見る。
+    // 片方で削除されたフォルダは、中に新しく入れる項目があるときだけ作り直す。中の項目を先に決める
+    // ため、深い順に見る。
     for &p in paths.iter().rev() {
         let (d, c) = (device.get(p), cloud.get(p));
         let was_synced = synced.get(p).is_some_and(|s| s.is_folder);
-        // 削除を同期しないときは、片方で削除されたフォルダは、中に新しく入れる項目があるときだけ作り直す。
-        let needed = |actions: &[Action]| {
+        let needed = || {
             let prefix = format!("{p}/");
-            actions.iter().any(|a| a.path().starts_with(&prefix))
+            transfers.iter().chain(&creates).any(|a: &Action| a.target().starts_with(&prefix))
         };
         match (d, c) {
-            (Some(d), None) if d.is_folder && was_synced && !delete => {
-                if needed(&transfers) || needed(&creates) {
-                    creates.push(Action::CreateCloudFolder(p.to_string()));
-                }
+            (Some(d), None) if d.is_folder && (!was_synced || needed()) => {
+                creates.push(Action::CreateCloudFolder(p.to_string()))
             }
-            (None, Some(c)) if c.is_folder && was_synced && !delete => {
-                if needed(&transfers) || needed(&creates) {
-                    creates.push(Action::CreateDeviceFolder(p.to_string()));
-                }
-            }
-            (Some(d), None) if d.is_folder => {
-                if was_synced && !has_survivor(device, &deleted_on_device, p) {
-                    deleted_on_device.insert(p);
-                    folder_deletes.push(Action::DeleteOnDevice(p.to_string()));
-                } else {
-                    creates.push(Action::CreateCloudFolder(p.to_string()));
-                }
-            }
-            (None, Some(c)) if c.is_folder => {
-                if was_synced && !has_survivor(cloud, &deleted_on_cloud, p) {
-                    deleted_on_cloud.insert(p);
-                    folder_deletes.push(Action::DeleteOnCloud(p.to_string()));
-                } else {
-                    creates.push(Action::CreateDeviceFolder(p.to_string()));
-                }
+            (None, Some(c)) if c.is_folder && (!was_synced || needed()) => {
+                creates.push(Action::CreateDeviceFolder(p.to_string()))
             }
             _ => {}
         }
     }
-    creates.reverse();
 
-    let actions = creates.into_iter().chain(transfers).chain(file_deletes).chain(folder_deletes).collect();
+    // 行き先の親フォルダが先にできているよう、フォルダの作成と移動を行き先の浅い順に並べる。
+    let mut structure: Vec<Action> = moves.into_iter().chain(creates).collect();
+    structure.sort_by(|a, b| a.target().cmp(b.target()));
+    let actions = structure.into_iter().chain(transfers).collect();
     Plan { actions, skipped }
-}
-
-/// フォルダ `folder` の中に、削除しない項目があれば `true`。
-fn has_survivor(nodes: &BTreeMap<String, Node>, deleted: &BTreeSet<&str>, folder: &str) -> bool {
-    let prefix = format!("{folder}/");
-    nodes.keys().any(|k| k.starts_with(&prefix) && !deleted.contains(k.as_str()))
 }
 
 /// 同期のあとの一覧から、次の同期で使う状態を作る。同期できていない項目 (`failed`) と同期しない項
@@ -333,7 +378,12 @@ fn settle(
         }
         match (device.get(p), cloud.get(p)) {
             (Some(d), Some(c)) if d.is_folder == c.is_folder => {
-                let item = SyncedItem { is_folder: d.is_folder, device: d.revision.clone(), cloud: c.revision.clone() };
+                let item = SyncedItem {
+                    is_folder: d.is_folder,
+                    device: d.revision.clone(),
+                    cloud: c.revision.clone(),
+                    device_id: d.device_id.clone(),
+                };
                 state.synced.insert(p.clone(), item);
             }
             (Some(_), None) | (None, Some(_)) => state.synced.extend(keep_old()),
@@ -370,7 +420,9 @@ impl DeviceSide {
                     let date = e.modified_date.as_deref().or(e.created_date.as_deref()).unwrap_or_default();
                     format!("{date}|{}", e.file_size.unwrap_or(0))
                 };
-                (p.clone(), Node { is_folder: e.is_folder(), revision, size: e.file_size })
+                let node =
+                    Node { is_folder: e.is_folder(), revision, size: e.file_size, device_id: Some(e.entry_id.clone()) };
+                (p.clone(), node)
             })
             .collect()
     }
@@ -405,7 +457,12 @@ impl CloudSide {
     fn nodes(&self) -> BTreeMap<String, Node> {
         self.entries
             .iter()
-            .map(|(p, e)| (p.clone(), Node { is_folder: e.is_folder, revision: e.revision.clone(), size: e.size }))
+            .map(|(p, e)| {
+                (
+                    p.clone(),
+                    Node { is_folder: e.is_folder, revision: e.revision.clone(), size: e.size, device_id: None },
+                )
+            })
             .collect()
     }
 
@@ -495,19 +552,20 @@ impl Apply<'_> {
                 self.cloud.upload(&device_version, path, Some(&replace), self.progress)?;
                 report.conflicts += 1;
             }
-            Action::DeleteOnDevice(path) => {
-                let entry = self.dev.get(path)?;
-                if !entry.is_folder() {
-                    report.deleted_on_device += 1;
-                }
-                self.device.delete(entry)?;
-            }
-            Action::DeleteOnCloud(path) => {
-                let entry = self.cl.get(path)?;
-                if !entry.is_folder {
-                    report.deleted_on_cloud += 1;
-                }
-                self.cloud.delete(entry)?;
+            Action::MoveOnCloud { from, to } => {
+                let entry = self.cl.get(from)?.clone();
+                self.cloud.move_entry(&entry, to)?;
+                // フォルダなら中身の場所も変わる。
+                let moved: Vec<CloudEntry> = self
+                    .cl
+                    .entries
+                    .values()
+                    .filter(|e| is_within(&e.path, from))
+                    .map(|e| CloudEntry { path: moved_path(&e.path, from, to).expect("within `from`"), ..e.clone() })
+                    .collect();
+                self.cl.entries.retain(|p, _| !is_within(p, from));
+                self.cl.entries.extend(moved.into_iter().map(|e| (e.path.clone(), e)));
+                report.moved += 1;
             }
         }
         Ok(())
@@ -562,11 +620,16 @@ mod tests {
     use super::*;
 
     fn file(rev: &str, size: u64) -> Node {
-        Node { is_folder: false, revision: rev.into(), size: Some(size) }
+        Node { is_folder: false, revision: rev.into(), size: Some(size), device_id: None }
     }
 
     fn folder() -> Node {
-        Node { is_folder: true, revision: String::new(), size: None }
+        Node { is_folder: true, revision: String::new(), size: None, device_id: None }
+    }
+
+    /// 端末の項目 (文書 ID 付き)。
+    fn on_device(node: Node, id: &str) -> Node {
+        Node { device_id: Some(id.into()), ..node }
     }
 
     fn nodes(items: &[(&str, Node)]) -> BTreeMap<String, Node> {
@@ -577,7 +640,25 @@ mod tests {
         items
             .iter()
             .map(|(p, f, d, c)| {
-                (p.to_string(), SyncedItem { is_folder: *f, device: d.to_string(), cloud: c.to_string() })
+                let item = SyncedItem { is_folder: *f, device: d.to_string(), cloud: c.to_string(), device_id: None };
+                (p.to_string(), item)
+            })
+            .collect()
+    }
+
+    /// 文書 ID 付きの前回の同期の記録。
+    fn synced_with_ids(items: &[(&str, bool, &str)]) -> BTreeMap<String, SyncedItem> {
+        items
+            .iter()
+            .map(|(p, f, id)| {
+                let (device, cloud) = if *f { ("", "") } else { ("d", "c") };
+                let item = SyncedItem {
+                    is_folder: *f,
+                    device: device.into(),
+                    cloud: cloud.into(),
+                    device_id: Some(id.to_string()),
+                };
+                (p.to_string(), item)
             })
             .collect()
     }
@@ -590,11 +671,15 @@ mod tests {
         Action::Download { path: p.into(), replace }
     }
 
+    fn moved(from: &str, to: &str) -> Action {
+        Action::MoveOnCloud { from: from.into(), to: to.into() }
+    }
+
     #[test]
     fn first_sync_copies_both_ways() {
         let device = nodes(&[("A", folder()), ("A/x.pdf", file("d1", 1)), ("same.pdf", file("d2", 5))]);
         let cloud = nodes(&[("B", folder()), ("B/y.pdf", file("c1", 2)), ("same.pdf", file("c2", 5))]);
-        let plan = plan(&device, &cloud, &BTreeMap::new(), false);
+        let plan = plan(&device, &cloud, &BTreeMap::new());
         assert_eq!(
             plan.actions,
             vec![
@@ -610,11 +695,23 @@ mod tests {
     fn first_sync_keeps_both_versions_when_sizes_differ() {
         let device = nodes(&[("a.pdf", file("d", 1))]);
         let cloud = nodes(&[("a.pdf", file("c", 2))]);
-        assert_eq!(plan(&device, &cloud, &BTreeMap::new(), false).actions, vec![Action::Conflict("a.pdf".into())]);
+        assert_eq!(plan(&device, &cloud, &BTreeMap::new()).actions, vec![Action::Conflict("a.pdf".into())]);
     }
 
     #[test]
-    fn deletions_stay_on_one_side_by_default() {
+    fn changes_go_to_the_other_side() {
+        let device = nodes(&[("dev.pdf", file("d2", 1)), ("cloud.pdf", file("d", 1)), ("both.pdf", file("d2", 1))]);
+        let cloud = nodes(&[("dev.pdf", file("c", 1)), ("cloud.pdf", file("c2", 1)), ("both.pdf", file("c2", 1))]);
+        let state =
+            synced(&[("dev.pdf", false, "d", "c"), ("cloud.pdf", false, "d", "c"), ("both.pdf", false, "d", "c")]);
+        assert_eq!(
+            plan(&device, &cloud, &state).actions,
+            vec![Action::Conflict("both.pdf".into()), download("cloud.pdf", true), upload("dev.pdf", true)]
+        );
+    }
+
+    #[test]
+    fn deletions_stay_on_one_side() {
         let device = nodes(&[("gone-on-cloud.pdf", file("d", 1)), ("edited.pdf", file("d2", 1))]);
         let cloud = nodes(&[("gone-on-device.pdf", file("c2", 1))]);
         let state = synced(&[
@@ -622,11 +719,11 @@ mod tests {
             ("gone-on-device.pdf", false, "d", "c"),
             ("edited.pdf", false, "d", "c"),
         ]);
-        assert!(plan(&device, &cloud, &state, false).actions.is_empty());
+        assert!(plan(&device, &cloud, &state).actions.is_empty());
     }
 
     #[test]
-    fn deleted_folder_is_recreated_only_for_new_files_by_default() {
+    fn deleted_folder_is_recreated_only_for_new_files() {
         let device = nodes(&[]);
         let cloud = nodes(&[
             ("A", folder()),
@@ -644,12 +741,45 @@ mod tests {
             ("C/old.pdf", false, "d", "c"),
         ]);
         assert_eq!(
-            plan(&device, &cloud, &state, false).actions,
+            plan(&device, &cloud, &state).actions,
             vec![
                 Action::CreateDeviceFolder("A".into()),
                 Action::CreateDeviceFolder("A/B".into()),
                 download("A/B/new.pdf", false),
             ]
+        );
+    }
+
+    #[test]
+    fn renamed_file_is_renamed_on_cloud() {
+        let device = nodes(&[("new.pdf", on_device(file("d2", 1), "doc1"))]);
+        let cloud = nodes(&[("old.pdf", file("c", 1))]);
+        let state = synced_with_ids(&[("old.pdf", false, "doc1")]);
+        // 名前を変えたあとの内容も比べる (端末で名前の変更と同時に書き込みもされた)。
+        assert_eq!(plan(&device, &cloud, &state).actions, vec![moved("old.pdf", "new.pdf"), upload("new.pdf", true)]);
+    }
+
+    #[test]
+    fn renamed_folder_is_moved_with_its_contents() {
+        let device = nodes(&[
+            ("B", on_device(folder(), "f1")),
+            ("B/x.pdf", on_device(file("d", 1), "doc1")),
+            ("B/sub", on_device(folder(), "f2")),
+            ("B/sub/new.pdf", on_device(file("d", 1), "doc2")),
+        ]);
+        let cloud = nodes(&[("A", folder()), ("A/x.pdf", file("c", 1)), ("A/sub", folder())]);
+        let state = synced_with_ids(&[("A", true, "f1"), ("A/x.pdf", false, "doc1"), ("A/sub", true, "f2")]);
+        assert_eq!(plan(&device, &cloud, &state).actions, vec![moved("A", "B"), upload("B/sub/new.pdf", false)]);
+    }
+
+    #[test]
+    fn moving_into_a_new_folder_creates_it_first() {
+        let device = nodes(&[("New", on_device(folder(), "f9")), ("New/x.pdf", on_device(file("d", 1), "doc1"))]);
+        let cloud = nodes(&[("x.pdf", file("c", 1))]);
+        let state = synced_with_ids(&[("x.pdf", false, "doc1")]);
+        assert_eq!(
+            plan(&device, &cloud, &state).actions,
+            vec![Action::CreateCloudFolder("New".into()), moved("x.pdf", "New/x.pdf")]
         );
     }
 
@@ -663,85 +793,25 @@ mod tests {
     }
 
     #[test]
-    fn changes_go_to_the_other_side() {
-        let device = nodes(&[("dev.pdf", file("d2", 1)), ("cloud.pdf", file("d", 1)), ("both.pdf", file("d2", 1))]);
-        let cloud = nodes(&[("dev.pdf", file("c", 1)), ("cloud.pdf", file("c2", 1)), ("both.pdf", file("c2", 1))]);
-        let state =
-            synced(&[("dev.pdf", false, "d", "c"), ("cloud.pdf", false, "d", "c"), ("both.pdf", false, "d", "c")]);
-        assert_eq!(
-            plan(&device, &cloud, &state, true).actions,
-            vec![Action::Conflict("both.pdf".into()), download("cloud.pdf", true), upload("dev.pdf", true)]
-        );
-    }
-
-    #[test]
-    fn deletions_go_to_the_other_side_unless_changed() {
-        let device = nodes(&[("gone-on-cloud.pdf", file("d", 1)), ("edited.pdf", file("d2", 1))]);
-        let cloud = nodes(&[("gone-on-device.pdf", file("c", 1))]);
-        let state = synced(&[
-            ("gone-on-cloud.pdf", false, "d", "c"),
-            ("gone-on-device.pdf", false, "d", "c"),
-            ("edited.pdf", false, "d", "c"),
-        ]);
-        assert_eq!(
-            plan(&device, &cloud, &state, true).actions,
-            vec![
-                upload("edited.pdf", false),
-                Action::DeleteOnDevice("gone-on-cloud.pdf".into()),
-                Action::DeleteOnCloud("gone-on-device.pdf".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn deleted_folder_is_kept_when_it_has_new_files() {
-        // 端末で A と A/B を削除したが、そのあとクラウドの A/B に新しいファイルが入った。
-        let device = nodes(&[]);
-        let cloud = nodes(&[
-            ("A", folder()),
-            ("A/B", folder()),
-            ("A/B/new.pdf", file("c", 1)),
-            ("A (2)", folder()),
-            ("A/old.pdf", file("c", 1)),
-        ]);
-        let state = synced(&[
-            ("A", true, "", ""),
-            ("A/B", true, "", ""),
-            ("A (2)", true, "", ""),
-            ("A/old.pdf", false, "d", "c"),
-        ]);
-        assert_eq!(
-            plan(&device, &cloud, &state, true).actions,
-            vec![
-                Action::CreateDeviceFolder("A".into()),
-                Action::CreateDeviceFolder("A/B".into()),
-                download("A/B/new.pdf", false),
-                Action::DeleteOnCloud("A/old.pdf".into()),
-                Action::DeleteOnCloud("A (2)".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn deleted_folder_is_deleted_with_its_contents() {
-        let device = nodes(&[("A", folder()), ("A/B", folder()), ("A/B/x.pdf", file("d", 1))]);
-        let cloud = nodes(&[]);
-        let state = synced(&[("A", true, "", ""), ("A/B", true, "", ""), ("A/B/x.pdf", false, "d", "c")]);
-        assert_eq!(
-            plan(&device, &cloud, &state, true).actions,
-            vec![
-                Action::DeleteOnDevice("A/B/x.pdf".into()),
-                Action::DeleteOnDevice("A/B".into()),
-                Action::DeleteOnDevice("A".into()),
-            ]
-        );
+    fn restore_forgets_the_deleted_items() {
+        let mut state = SyncState {
+            synced: synced(&[("A", true, "", ""), ("A/x.pdf", false, "d", "c"), ("B.pdf", false, "d", "c")]),
+            cloud: [("A".to_string(), true), ("A/x.pdf".to_string(), false), ("B.pdf".to_string(), false)].into(),
+            excluded: ["A/x.pdf".to_string()].into(),
+            ..Default::default()
+        };
+        assert!(state.deleted_on_device("A/x.pdf"));
+        state.restore("A");
+        assert!(!state.deleted_on_device("A/x.pdf"));
+        assert!(state.excluded.is_empty());
+        assert_eq!(state.synced.keys().collect::<Vec<_>>(), ["B.pdf"]);
     }
 
     #[test]
     fn mismatched_types_are_skipped() {
         let device = nodes(&[("x.pdf", folder())]);
         let cloud = nodes(&[("x.pdf", file("c", 1))]);
-        let plan = plan(&device, &cloud, &BTreeMap::new(), false);
+        let plan = plan(&device, &cloud, &BTreeMap::new());
         assert!(plan.actions.is_empty());
         assert_eq!(plan.skipped, vec!["x.pdf".to_string()]);
     }

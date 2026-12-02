@@ -106,9 +106,8 @@ impl QuadernoApp {
     fn open_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get(ix).cloned() else {
             // 端末の項目のあとの行は、クラウドにだけある項目。
-            if let Some(item) = self.cloud_only.get(ix - self.entries.len()) {
-                let message = format!("「{}」はクラウドにだけあります。同期すると端末に保存されます", item.name);
-                self.notify_warning(message, window, cx);
+            if let Some(item) = self.cloud_only.get(ix - self.entries.len()).cloned() {
+                self.open_cloud_only(item, window, cx);
             }
             return;
         };

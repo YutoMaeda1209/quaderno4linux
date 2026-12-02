@@ -95,20 +95,31 @@ impl CloudStorage for MemoryCloud {
         Ok(())
     }
 
-    fn delete(&self, entry: &CloudEntry) -> Result<()> {
+    fn move_entry(&self, entry: &CloudEntry, path: &str) -> Result<()> {
+        self.require_parent(path)?;
+        let mut items = self.items.lock().unwrap();
+        assert!(!items.contains_key(path), "{path} already exists");
         let prefix = format!("{}/", entry.path);
-        self.items.lock().unwrap().retain(|p, _| p != &entry.path && !p.starts_with(&prefix));
+        let moved: Vec<String> =
+            items.keys().filter(|p| **p == entry.path || p.starts_with(&prefix)).cloned().collect();
+        for old in moved {
+            let item = items.remove(&old).unwrap();
+            items.insert(format!("{path}{}", &old[entry.path.len()..]), item);
+        }
         Ok(())
     }
 }
 
-fn run(client: &DeviceClient, cloud: &MemoryCloud, state: &mut SyncState) -> SyncReport {
-    sync(client, cloud, state, false, &|_| {}, &no_progress()).expect("sync")
+impl MemoryCloud {
+    /// クラウドで項目 (フォルダなら中身も) を削除する。
+    fn remove(&self, path: &str) {
+        let prefix = format!("{path}/");
+        self.items.lock().unwrap().retain(|p, _| p != path && !p.starts_with(&prefix));
+    }
 }
 
-/// 削除も同期する。
-fn run_with_deletions(client: &DeviceClient, cloud: &MemoryCloud, state: &mut SyncState) -> SyncReport {
-    sync(client, cloud, state, true, &|_| {}, &no_progress()).expect("sync")
+fn run(client: &DeviceClient, cloud: &MemoryCloud, state: &mut SyncState) -> SyncReport {
+    sync(client, cloud, state, &|_| {}, &no_progress()).expect("sync")
 }
 
 fn device_files(device: &MockDevice) -> BTreeMap<String, Vec<u8>> {
@@ -152,20 +163,22 @@ fn two_way_sync() {
     assert_eq!(state.cloud.get("B"), Some(&true));
     assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
 
-    // クラウドでの変更は端末に反映する。端末での削除は、通常はクラウドに反映せず、端末にも戻さない。
+    // クラウドでの変更は端末に反映する。端末で削除したファイルはクラウドに残し (保管)、端末にも戻さ
+    // ない。
     cloud.put("c.pdf", b"cloud-c v2");
     let d = client.resolve_path("Document/d.pdf").unwrap();
     client.delete(&d).unwrap();
     let report = run(&client, &cloud, &mut state);
-    assert_eq!((report.downloaded, report.deleted_on_cloud), (1, 0));
+    assert_eq!(report.downloaded, 1);
     assert_eq!(device_files(&device)["c.pdf"], b"cloud-c v2");
-    assert!(cloud.files().contains_key("d.pdf"));
+    assert_eq!(cloud.files()["d.pdf"], b"dev-d");
     assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
     assert!(!device_files(&device).contains_key("d.pdf"));
-    // 削除も同期すると、クラウドからも削除する。
-    let report = run_with_deletions(&client, &cloud, &mut state);
-    assert_eq!(report.deleted_on_cloud, 1);
-    assert!(!cloud.files().contains_key("d.pdf"));
+    assert!(state.deleted_on_device("d.pdf"));
+    // 選んで端末に戻せる。
+    state.restore("d.pdf");
+    assert_eq!(run(&client, &cloud, &mut state).downloaded, 1);
+    assert_eq!(device_files(&device)["d.pdf"], b"dev-d");
 
     // 両方で変更したファイルは両方の版を残す。
     let x = client.resolve_path("Document/A/x.pdf").unwrap();
@@ -179,6 +192,7 @@ fn two_way_sync() {
         ("A/x (クラウド).pdf", b"cloud-x v2!"),
         ("B/y.pdf", b"cloud-y"),
         ("c.pdf", b"cloud-c v2"),
+        ("d.pdf", b"dev-d"),
     ]);
     assert_eq!(device_files(&device), expected);
     let mut with_notes = expected.clone();
@@ -186,34 +200,42 @@ fn two_way_sync() {
     assert_eq!(cloud.files(), with_notes);
     assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
 
-    // クラウドでフォルダごと削除しても、通常は端末に残し、クラウドにも戻さない。
-    cloud.delete(&cloud.entry("B")).unwrap();
+    // クラウドでフォルダごと削除しても、端末には残し、クラウドにも戻さない。
+    cloud.remove("B");
     assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
     assert!(device_files(&device).contains_key("B/y.pdf"));
     assert!(!cloud.items.lock().unwrap().contains_key("B"));
-    // 削除も同期すると、端末からも削除する。
-    let report = run_with_deletions(&client, &cloud, &mut state);
-    assert_eq!(report.deleted_on_device, 1);
-    assert!(!device.folders().contains(&"Document/B".to_string()));
+
+    // 端末での名前の変更とフォルダの移動は、クラウドでも名前の変更と移動にする (古い名前で残さない)。
+    let c = client.resolve_path("Document/c.pdf").unwrap();
+    client.rename(&c, "c-renamed.pdf").unwrap();
+    let folder_a = client.resolve_path("Document/A").unwrap();
+    client.rename(&folder_a, "A2").unwrap();
+    let report = run(&client, &cloud, &mut state);
+    assert_eq!((report.moved, report.uploaded, report.downloaded), (2, 0, 0));
+    let files_now = cloud.files();
+    assert_eq!(files_now["c-renamed.pdf"], b"cloud-c v2");
+    assert_eq!(files_now["A2/x (クラウド).pdf"], b"cloud-x v2!");
+    assert!(!files_now.contains_key("c.pdf") && !files_now.keys().any(|p| p.starts_with("A/")));
+    assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
 
     // 同期しないことにしたフォルダは、中の追加も変更も反映しない。戻すと反映する。
-    state.excluded.insert("A".into());
+    state.excluded.insert("A2".into());
     device.add_document(&a, "new.pdf", b"dev-new");
-    cloud.put("A/x.pdf", b"cloud-x v3");
+    cloud.put("A2/x.pdf", b"cloud-x v3");
     assert_eq!(run(&client, &cloud, &mut state), SyncReport::default());
-    assert_eq!(device_files(&device)["A/x.pdf"], b"dev-x v2");
-    assert!(!cloud.files().contains_key("A/new.pdf"));
+    assert_eq!(device_files(&device)["A2/x.pdf"], b"dev-x v2");
+    assert!(!cloud.files().contains_key("A2/new.pdf"));
     state.excluded.clear();
     let report = run(&client, &cloud, &mut state);
     assert_eq!((report.uploaded, report.downloaded, report.conflicts), (1, 1, 0));
-    assert_eq!(device_files(&device)["A/x.pdf"], b"cloud-x v3");
-    assert_eq!(cloud.files()["A/new.pdf"], b"dev-new");
+    assert_eq!(device_files(&device)["A2/x.pdf"], b"cloud-x v3");
+    assert_eq!(cloud.files()["A2/new.pdf"], b"dev-new");
 
-    // 同期先が変わったら、前回の状態を使わない (端末のファイルを削除しない)。
+    // 同期先が変わったら、前回の状態を使わない。
     let other = MemoryCloud::default();
     let mut moved = state.clone();
     moved.root = "elsewhere".into();
     let report = run(&client, &other, &mut moved);
-    assert_eq!(report.deleted_on_device, 0);
-    assert_eq!(report.uploaded, 4);
+    assert_eq!(report.uploaded, 6);
 }

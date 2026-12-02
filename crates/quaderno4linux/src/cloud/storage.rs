@@ -51,6 +51,7 @@ pub trait CloudStorage: Send + Sync {
     /// ファイルを `dest` にダウンロードする。
     fn download(&self, entry: &CloudEntry, dest: &Path, progress: &Progress) -> Result<()>;
 
-    /// 項目を削除する。サービスにゴミ箱があれば、そこに移す。
-    fn delete(&self, entry: &CloudEntry) -> Result<()>;
+    /// 項目を `path` に移す (名前の変更を含む)。フォルダなら中身も一緒に移る。行き先の親フォルダは作成
+    /// 済みか [`CloudStorage::list`] で見つけたもの。
+    fn move_entry(&self, entry: &CloudEntry, path: &str) -> Result<()>;
 }

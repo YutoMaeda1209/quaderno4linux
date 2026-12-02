@@ -295,19 +295,22 @@ pub struct GoogleDrive {
     token_http: Client,
     refresh_token: RefreshToken,
     folder: String,
+    keep_revisions: bool,
     access_token: Mutex<Option<(String, Instant)>>,
     /// 相対パスからフォルダ ID への対応。`""` は同期先フォルダ。
     folders: Mutex<HashMap<String, String>>,
 }
 
 impl GoogleDrive {
-    pub fn new(client: OAuthClient, refresh_token: String, folder: String) -> Result<Self> {
+    /// `keep_revisions` なら、アップロードで置き換える前の版を期限なしで残す。
+    pub fn new(client: OAuthClient, refresh_token: String, folder: String, keep_revisions: bool) -> Result<Self> {
         Ok(Self {
             http: http_client()?,
             oauth: client.build()?,
             token_http: token_client()?,
             refresh_token: RefreshToken::new(refresh_token),
             folder,
+            keep_revisions,
             access_token: Mutex::new(None),
             folders: Mutex::new(HashMap::new()),
         })
@@ -519,10 +522,70 @@ impl CloudStorage for GoogleDrive {
         replace: Option<&CloudEntry>,
         progress: &Progress,
     ) -> Result<CloudEntry> {
+        if self.keep_revisions {
+            match self.upload_file(local, path, replace, progress, true) {
+                Ok(entry) => return Ok(entry),
+                // 期限なしで残せる版は 1 ファイルにつき 200 まで。超えたら、版を残さずに保存する。
+                Err(e) => {
+                    log::warn!("版を残してアップロードできないため、版を残さずにアップロードします ({path}): {e:#}")
+                }
+            }
+        }
+        self.upload_file(local, path, replace, progress, false)
+    }
+
+    fn download(&self, entry: &CloudEntry, dest: &Path, progress: &Progress) -> Result<()> {
+        self.download_file(entry, dest, progress)
+    }
+
+    fn move_entry(&self, entry: &CloudEntry, path: &str) -> Result<()> {
+        let parent_of = |p: &str| p.rsplit_once('/').map_or("", |(parent, _)| parent).to_string();
+        let (old_parent, new_parent) = (self.folder_id(&parent_of(&entry.path))?, self.folder_id(&parent_of(path))?);
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        self.send(|http| {
+            let mut req = http.patch(format!("{API_URL}/files/{}", entry.id)).json(&json!({ "name": name }));
+            if old_parent != new_parent {
+                req = req.query(&[("addParents", &new_parent), ("removeParents", &old_parent)]);
+            }
+            Ok(req.timeout(API_TIMEOUT))
+        })?;
+        if entry.is_folder {
+            // 中のフォルダの場所も変わる。
+            let mut folders = self.folders.lock().unwrap();
+            let prefix = format!("{}/", entry.path);
+            let moved: Vec<(String, String)> = folders
+                .keys()
+                .filter_map(|p| {
+                    if *p == entry.path {
+                        Some((p.clone(), path.to_string()))
+                    } else {
+                        p.strip_prefix(&prefix).map(|rest| (p.clone(), format!("{path}/{rest}")))
+                    }
+                })
+                .collect();
+            for (old, new) in moved {
+                let id = folders.remove(&old).expect("listed above");
+                folders.insert(new, id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GoogleDrive {
+    fn upload_file(
+        &self,
+        local: &Path,
+        path: &str,
+        replace: Option<&CloudEntry>,
+        progress: &Progress,
+        keep_revision: bool,
+    ) -> Result<CloudEntry> {
         let total = std::fs::metadata(local)?.len();
         // 大きなファイルも送れるよう、再開可能なアップロードを使う。最初のリクエストでメタデータを送
         // り、返されたセッションの URL に内容を送る。
-        let params = [("uploadType", "resumable"), ("fields", FILE_FIELDS)];
+        let keep = if keep_revision { "true" } else { "false" };
+        let params = [("uploadType", "resumable"), ("fields", FILE_FIELDS), ("keepRevisionForever", keep)];
         let session = match replace {
             Some(entry) => self.send(|http| {
                 Ok(http
@@ -557,7 +620,7 @@ impl CloudStorage for GoogleDrive {
         Ok(file.into_entry(path.to_string()))
     }
 
-    fn download(&self, entry: &CloudEntry, dest: &Path, progress: &Progress) -> Result<()> {
+    fn download_file(&self, entry: &CloudEntry, dest: &Path, progress: &Progress) -> Result<()> {
         let mut resp =
             self.send(|http| Ok(http.get(format!("{API_URL}/files/{}", entry.id)).query(&[("alt", "media")])))?;
         let total = resp.content_length().or(entry.size).unwrap_or(0);
@@ -577,17 +640,6 @@ impl CloudStorage for GoogleDrive {
         out.flush()?;
         drop(out);
         std::fs::rename(&tmp, dest)?;
-        Ok(())
-    }
-
-    fn delete(&self, entry: &CloudEntry) -> Result<()> {
-        // 完全には削除せず、ゴミ箱に移す。誤って同期しても Drive から戻せる。
-        self.send(|http| {
-            Ok(http
-                .patch(format!("{API_URL}/files/{}", entry.id))
-                .json(&json!({ "trashed": true }))
-                .timeout(API_TIMEOUT))
-        })?;
         Ok(())
     }
 }

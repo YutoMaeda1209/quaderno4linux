@@ -56,7 +56,7 @@ cargo test --workspace
   モック端末とペアリングすると実機の認証情報が上書きされるので、モックで試すときは `XDG_CONFIG_HOME` を一時ディレクトリに向けてください。
 - ログは `~/.local/state/quaderno4linux/quaderno4linux.log` に出ます (起動ごとに上書き)。
 - クラウド同期の前回の状態は `~/.local/state/quaderno4linux/sync/` に、端末と同期先ごとに保存されます。\
-  同期は片方での削除をもう片方に反映するので、モックで試すときは `XDG_STATE_HOME` も一時ディレクトリに向けてください。
+  モック端末の文書が実際の Google Drive に保存されないよう、モックで同期を試すときは `XDG_STATE_HOME` も一時ディレクトリに向け、Google アカウントと連携し直してください。
 - Google Drive との連携には、ビルド時に環境変数 `QUADERNO_GOOGLE_CLIENT_ID` と `QUADERNO_GOOGLE_CLIENT_SECRET` で埋め込む OAuth クライアント (種類は「デスクトップ アプリ」) を使います。\
   設定せずにビルドすると連携のボタンが無効になります。リリースではリポジトリの同名の secret から渡します。
   クライアントの Cloud プロジェクトでは、Google Drive API と Google Picker API (「Drive から取り込む」で使う) を有効にしてください。

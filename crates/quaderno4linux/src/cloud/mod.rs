@@ -72,11 +72,13 @@ pub struct GoogleDriveSettings {
     pub folder: String,
     /// Google アカウントと連携すると受け取る。
     pub refresh_token: Option<String>,
+    /// アップロードで置き換える前の版を、期限なしで Drive に残す。
+    pub keep_revisions: bool,
 }
 
 impl Default for GoogleDriveSettings {
     fn default() -> Self {
-        Self { folder: DEFAULT_FOLDER.into(), refresh_token: None }
+        Self { folder: DEFAULT_FOLDER.into(), refresh_token: None, keep_revisions: false }
     }
 }
 
@@ -139,7 +141,7 @@ impl SyncSettings {
                 let s = &self.google_drive;
                 let token = s.refresh_token.clone().context("Google アカウントと連携していません")?;
                 let client = OAuthClient::built_in().context(NO_BUILT_IN_CLIENT)?;
-                Ok(Box::new(GoogleDrive::new(client, token, s.folder.clone())?))
+                Ok(Box::new(GoogleDrive::new(client, token, s.folder.clone(), s.keep_revisions)?))
             }
         }
     }
@@ -215,9 +217,47 @@ impl QuadernoApp {
         Some(SyncMarks {
             device: on_device,
             cloud: state.cloud.contains_key(&path),
+            deleted_on_device: !on_device && state.deleted_on_device(&path),
             included: !state.is_excluded(&path),
             folder_excluded: !dir.is_empty() && state.is_excluded(&dir),
         })
+    }
+
+    /// クラウドにだけある項目を開こうとしたとき。端末から削除した項目なら、端末に戻すか尋ねる。
+    pub fn open_cloud_only(&mut self, item: CloudOnlyItem, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.relative_path(&item.name);
+        let deleted = self.sync_state.as_ref().is_some_and(|s| s.deleted_on_device(&path));
+        if !deleted {
+            let message = format!("「{}」はクラウドにだけあります。次の同期で端末に保存されます", item.name);
+            self.notify_warning(message, window, cx);
+            return;
+        }
+        let what = if item.is_folder { "フォルダとその中身" } else { "ファイル" };
+        let message = format!(
+            "端末から削除した{what}「{}」を、{} から端末にダウンロードします。",
+            item.name,
+            self.sync_settings.provider.label()
+        );
+        self.confirm("端末に戻す", message, "戻す", false, window, cx, move |this, window, cx| {
+            this.restore_to_device(&path, window, cx)
+        });
+    }
+
+    /// 端末から削除した項目 `path` を、同期して端末に戻す。
+    fn restore_to_device(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            self.notify_warning("別の処理を実行中です。完了までお待ちください", window, cx);
+            return;
+        }
+        let Connection::Connected { device_id, .. } = &self.connection else { return };
+        let Some(state_path) = self.sync_settings.state_path(device_id) else { return };
+        let Some(state) = self.sync_state.as_mut() else { return };
+        state.restore(path);
+        if let Err(e) = state.save(&state_path) {
+            self.notify_error("端末に戻せませんでした", &e, window, cx);
+            return;
+        }
+        self.sync_now(window, cx);
     }
 
     /// 現在のフォルダの `name` を同期するかを切り替え、すぐに保存する。
@@ -251,24 +291,8 @@ impl QuadernoApp {
         }
     }
 
-    /// 同期する。片方で削除された項目は、もう片方に残す。
+    /// 同期する。削除はどちらにも反映しない。
     pub fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_sync(false, window, cx);
-    }
-
-    /// 確認してから、削除も含めて同期する。
-    pub fn sync_with_deletions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let message = format!(
-            "前回の同期のあと端末で削除した項目を {provider} から削除し、{provider} で削除した項目を端末から削除します。\
-             {provider} から削除した項目はゴミ箱から戻せますが、端末から削除した項目は元に戻せません。",
-            provider = self.sync_settings.provider.label()
-        );
-        self.confirm("削除も同期", message, "同期", true, window, cx, |this, window, cx| {
-            this.run_sync(true, window, cx)
-        });
-    }
-
-    fn run_sync(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.require_client(window, cx) else { return };
         if !self.sync_settings.ready() {
             let message = format!(
@@ -284,9 +308,8 @@ impl QuadernoApp {
             self.notify_error("同期できません", "同期の状態の保存先を決められません", window, cx);
             return;
         };
-        let label = if delete { "削除も含めて同期しています" } else { "同期しています" };
         self.run_task(
-            format!("{} と{label}", settings.provider.label()),
+            format!("{} と同期しています", settings.provider.label()),
             window,
             cx,
             move |progress| {
@@ -296,7 +319,7 @@ impl QuadernoApp {
                     let progress = progress.clone();
                     move |d: String| progress.set_detail(d)
                 };
-                let result = sync::sync(&client, storage.as_ref(), &mut state, delete, &detail, &progress.callback());
+                let result = sync::sync(&client, storage.as_ref(), &mut state, &detail, &progress.callback());
                 // 失敗しても、それまでに同期できた分を残す。
                 state.save(&state_path).context("同期の状態を保存できません")?;
                 Ok((result?, state))
@@ -356,6 +379,7 @@ impl QuadernoApp {
                 folder: normalize_folder(&form.folder.read(cx).value()),
                 // 連携はダイアログのボタンでその場で保存している。
                 refresh_token: current.google_drive.refresh_token.clone(),
+                keep_revisions: *form.keep_revisions.read(cx),
             },
         };
         if new == *current {
@@ -446,6 +470,7 @@ impl QuadernoApp {
         };
         let url = auth.url().to_string();
         let folder = self.sync_settings.google_drive.folder.clone();
+        let keep_revisions = self.sync_settings.google_drive.keep_revisions;
         let started = self.run_task(
             "ブラウザで取り込む PDF を選んでください",
             window,
@@ -453,7 +478,7 @@ impl QuadernoApp {
             move |progress| {
                 let authorized = auth.finish(AUTHORIZATION_TIMEOUT)?;
                 progress.set_detail(format!("Google Drive の {folder} にコピーしています"));
-                let drive = GoogleDrive::new(client, authorized.refresh_token.clone(), folder.clone())?;
+                let drive = GoogleDrive::new(client, authorized.refresh_token.clone(), folder.clone(), keep_revisions)?;
                 let report = drive.import(&authorized.picked_file_ids)?;
                 Ok((authorized.refresh_token, folder, report))
             },
@@ -545,27 +570,16 @@ impl QuadernoApp {
             .gap_2()
             .child(div().text_xs().text_color(theme.muted_foreground).child(status))
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("sync-now")
-                            .label("今すぐ同期")
-                            .icon(IconName::RefreshCw)
-                            .tooltip("片方で削除した項目は、もう片方に残します")
-                            .small()
-                            .outline()
-                            .disabled(!can_sync)
-                            .on_click(cx.listener(|this, _, window, cx| this.sync_now(window, cx))),
-                    )
-                    .child(
-                        Button::new("sync-with-deletions")
-                            .label("削除も同期")
-                            .tooltip("片方で削除した項目を、もう片方からも削除します")
-                            .small()
-                            .ghost()
-                            .disabled(!can_sync)
-                            .on_click(cx.listener(|this, _, window, cx| this.sync_with_deletions(window, cx))),
-                    ),
+                h_flex().gap_2().child(
+                    Button::new("sync-now")
+                        .label("今すぐ同期")
+                        .icon(IconName::RefreshCw)
+                        .tooltip("端末で削除したファイルは、クラウドに残します")
+                        .small()
+                        .outline()
+                        .disabled(!can_sync)
+                        .on_click(cx.listener(|this, _, window, cx| this.sync_now(window, cx))),
+                ),
             )
             .child(
                 h_flex().gap_2().child(import).child(
@@ -586,6 +600,8 @@ impl QuadernoApp {
 pub struct SyncMarks {
     pub device: bool,
     pub cloud: bool,
+    /// 同期したあと端末から削除し、クラウドにだけ残っている。
+    pub deleted_on_device: bool,
     /// 同期する項目か (その項目か、それを含むフォルダが同期しない設定になっていなければ `true`)。
     pub included: bool,
     /// 現在のフォルダが同期しない設定になっている。中の項目は個別に切り替えられない。
@@ -621,14 +637,14 @@ pub fn sync_marks(
             let included = *checked;
             app.update(cx, |this, cx| this.set_sync_included(&name, included, window, cx));
         });
-    h_flex().flex_shrink_0().gap_2().child(presence_marks(row_ix, marks.device, marks.cloud, cx)).child(toggle)
+    h_flex().flex_shrink_0().gap_2().child(presence_marks(row_ix, marks, cx)).child(toggle)
 }
 
 /// 端末とクラウドのそれぞれに項目があるかを示すマーク。
-fn presence_marks(row_ix: usize, device: bool, cloud: bool, cx: &App) -> impl IntoElement + use<> {
+fn presence_marks(row_ix: usize, marks: SyncMarks, cx: &App) -> impl IntoElement + use<> {
+    use gpui_kit::assets::IconName;
     let theme = cx.theme();
-    let mark = |id: &'static str, icon: gpui_kit::assets::IconName, present: bool, place: &'static str| {
-        let tooltip = format!("{place}に{}", if present { "あります" } else { "ありません" });
+    let mark = |id: &'static str, icon: IconName, present: bool, tooltip: &'static str| {
         div()
             .id((id, row_ix))
             .flex_shrink_0()
@@ -638,16 +654,24 @@ fn presence_marks(row_ix: usize, device: bool, cloud: bool, cx: &App) -> impl In
                     .text_color(if present { theme.primary } else { theme.muted_foreground })
                     .when(!present, |icon| icon.opacity(0.35)),
             )
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
     };
-    h_flex().flex_shrink_0().gap_1().child(mark("on-device", gpui_kit::assets::IconName::Tablet, device, "端末")).child(
-        mark(
-            "on-cloud",
-            if cloud { gpui_kit::assets::IconName::Cloud } else { gpui_kit::assets::IconName::CloudOff },
-            cloud,
-            "クラウド",
-        ),
-    )
+    let device_tip = match (marks.device, marks.deleted_on_device) {
+        (true, _) => "端末にあります",
+        (false, true) => "端末から削除しました。開くと端末に戻せます",
+        (false, false) => "端末にありません。次の同期で端末に保存します",
+    };
+    let (cloud_icon, cloud_tip) = match (marks.cloud, marks.deleted_on_device) {
+        (true, true) => (IconName::Archive, "クラウドに保管しています"),
+        (true, false) => (IconName::Cloud, "クラウドにあります"),
+        (false, _) => (IconName::CloudOff, "クラウドにありません。次の同期でクラウドに保存します"),
+    };
+    h_flex().flex_shrink_0().gap_1().child(mark("on-device", IconName::Tablet, marks.device, device_tip)).child(mark(
+        "on-cloud",
+        cloud_icon,
+        marks.cloud,
+        cloud_tip,
+    ))
 }
 
 /// 前回の同期のあとクラウドにあった項目のうち、フォルダ `dir` (ルートからの相対パス) の直下にあり、
@@ -671,8 +695,7 @@ fn report_summary(report: &SyncReport) -> String {
     let parts: Vec<String> = [
         (report.uploaded, "クラウドに保存"),
         (report.downloaded, "端末に保存"),
-        (report.deleted_on_cloud, "クラウドから削除"),
-        (report.deleted_on_device, "端末から削除"),
+        (report.moved, "クラウドで名前を変更・移動"),
         (report.conflicts, "両方で変更 (両方の版を保存)"),
     ]
     .into_iter()
@@ -691,6 +714,7 @@ fn report_summary(report: &SyncReport) -> String {
 struct SyncForm {
     enabled: Entity<bool>,
     sync_on_connect: Entity<bool>,
+    keep_revisions: Entity<bool>,
     folder: Entity<InputState>,
     linked: Entity<bool>,
 }
@@ -702,6 +726,7 @@ impl SyncForm {
         Self {
             enabled: cx.new(|_| settings.enabled),
             sync_on_connect: cx.new(|_| settings.sync_on_connect),
+            keep_revisions: cx.new(|_| settings.google_drive.keep_revisions),
             folder,
             linked: cx.new(|_| settings.linked()),
         }
@@ -752,9 +777,10 @@ impl SyncForm {
                  PDF は、サイドバーの「Drive から取り込む」で選ぶと、同期先フォルダにコピーして同期します。",
             )
             .child(
-                "「今すぐ同期」では、片方で削除した項目をもう片方に残します。もう片方からも削除するときは\
-                 「削除も同期」を使ってください。Google Drive から削除した項目はゴミ箱に移すので、Drive のゴミ箱\
-                 から戻せます。ファイル一覧のスイッチで、項目ごとに同期するかを切り替えられます。",
+                "Google Drive を端末の保管庫として使います。端末で削除したファイルは Drive に残り、ファイル一覧で\
+                 開くと端末に戻せます。Drive で削除したファイルも端末には残ります。端末で名前を変えたり移動したり\
+                 したファイルは、Drive でも同じようにします。ファイル一覧のスイッチで、項目ごとに同期するかを切り\
+                 替えられます。",
             );
 
         v_flex()
@@ -785,6 +811,20 @@ impl SyncForm {
                                 .child(switch("sync-on-connect", &self.sync_on_connect))
                                 .child(div().text_sm().child("端末に接続するたびに同期する")),
                         ),
+                    )
+                    .child(
+                        field()
+                            .label("変更前の版")
+                            .description(
+                                "端末で書き込みをしたファイルなどを上書きする前の版を、期限なしで Drive に残します。\
+                                 Drive の容量を使います。オフでも、Drive は古い版を 30 日間残します",
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(switch("keep-revisions", &self.keep_revisions))
+                                    .child(div().text_sm().child("変更前の版を期限なしで残す")),
+                            ),
                     ),
             )
             .child(note)
