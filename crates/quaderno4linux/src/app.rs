@@ -27,6 +27,8 @@ use crate::explorer::EntryTable;
 use crate::tasks::TaskProgress;
 
 pub const CONTEXT: &str = "QuadernoApp";
+/// GitHub Pages で公開しているプライバシーポリシー (`docs/privacy.md`)。
+const PRIVACY_POLICY_URL: &str = "https://yutomaeda1209.github.io/quaderno4linux/privacy.html";
 
 pub mod actions {
     gpui_kit::actions!(
@@ -836,11 +838,22 @@ impl Render for QuadernoApp {
                         .justify_between()
                         .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Quaderno4Linux"))
                         .child(
-                            Button::new("licenses")
-                                .label("ライセンス")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, window, cx| this.show_licenses(window, cx))),
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("privacy-policy")
+                                        .label("プライバシーポリシー")
+                                        .small()
+                                        .ghost()
+                                        .on_click(|_, _, cx| cx.open_url(PRIVACY_POLICY_URL)),
+                                )
+                                .child(
+                                    Button::new("licenses")
+                                        .label("ライセンス")
+                                        .small()
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, window, cx| this.show_licenses(window, cx))),
+                                ),
                         ),
                 ),
             )
