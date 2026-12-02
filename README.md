@@ -34,6 +34,7 @@ cargo fmt --all --check
 | `crates/quaderno-core` | プロトコル実装 |
 | `crates/quaderno4linux` | GPUI デスクトップアプリ |
 | `crates/quaderno-mock` | 開発・テスト用のモック端末 |
+| `docs` | GitHub Pages (ホームページとプライバシーポリシー) |
 | `packaging/licenses` | ライセンス情報で利用するテンプレート |
 | `packaging/linux` | udev ルール、デスクトップエントリ |
 

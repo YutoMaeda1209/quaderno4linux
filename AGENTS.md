@@ -16,6 +16,8 @@ Rust と GPUI Kit で実装しています。機能や使い方は [README.md](R
   - `tasks.rs`: バックグラウンド処理
   - `update.rs`: 起動時の新しいバージョンの確認 (GitHub の Releases)
 - `crates/quaderno-mock`: 開発とテスト用のモック端末。E2E テスト (`tests/end_to_end.rs`) もここにある
+- `docs`: GitHub Pages (<https://yutomaeda1209.github.io/quaderno4linux/>) のホームページ (`index.md`) とプライバシーポリシー (`privacy.md`)。\
+  Google の OAuth 同意画面に登録している。アプリが扱うデータや通信先を変えたら、プライバシーポリシーも更新する
 - `packaging/linux`: udev ルールとデスクトップエントリ
 - `packaging/licenses`: 依存クレートのライセンス一覧 (`THIRD_PARTY_LICENSES.html`) を生成する cargo-about の設定とテンプレート。\
   リリースのワークフローで生成し、deb / rpm に同梱する
