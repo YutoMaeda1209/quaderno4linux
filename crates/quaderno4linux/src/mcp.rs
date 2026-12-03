@@ -1,25 +1,27 @@
 //! 端末の文書を操作する MCP (Model Context Protocol) サーバー。
 //!
-//! `quaderno4linux mcp [--connect <address>]` で起動し、標準入出力で JSON-RPC 2.0 のメッセージ
-//! (1 行に 1 つ) をやり取りする。標準出力はプロトコル専用なので、ログは標準エラー出力とログファイル
-//! にだけ出す。端末には最初のツールの呼び出しで接続し、通信に失敗したら次の呼び出しで接続し直す。
-//! 端末を探すために Bluetooth PAN でつないだ場合は、終了するときに切断する。
+//! `quaderno4linux mcp [--connect <address>]` で起動し、標準入出力で MCP クライアントとやり取りする。
+//! プロトコルは [rmcp](https://crates.io/crates/rmcp) で扱う。標準出力はプロトコル専用なので、ログは
+//! 標準エラー出力とログファイルにだけ出す。端末には最初のツールの呼び出しで接続し、通信に失敗したら
+//! 次の呼び出しで接続し直す。端末を探すために Bluetooth PAN でつないだ場合は、終了するときに切断する。
 
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use quaderno_core::bluetooth::{self, BluetoothDevice};
 use quaderno_core::usb::{self, UsbNetMode};
 use quaderno_core::{
     CredentialStore, DeviceAddress, DeviceClient, Entry, Error, ROOT_FOLDER_ID, Transport, format_size, no_progress,
 };
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{Value, json};
-
-/// 対応するプロトコルのバージョン (新しい順)。
-const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// 端末上のルートフォルダの名前。パスはこの名前から始まる。
 const ROOT_NAME: &str = "Document";
@@ -29,105 +31,48 @@ const INSTRUCTIONS: &str = "富士通 QUADERNO (電子ペーパー端末) の文
 (`Document/` は省略できます)。端末に保存できる文書は PDF だけです。\
 文書の内容を読むときは download でローカルに保存してから、そのファイルを読んでください。";
 
-/// `quaderno4linux mcp` の本体。標準入力が閉じるまで要求に応答する。
+/// `quaderno4linux mcp` の本体。クライアントが標準入力を閉じるまで要求に応答する。
 pub fn run(address: Option<String>) -> Result<()> {
-    let mut server = Server::new(address);
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(response) = server.handle_line(&line) {
-            writeln!(stdout, "{response}")?;
-            stdout.flush()?;
-        }
-    }
-    if let Some(dev) = server.bt_link.take() {
-        bluetooth::disconnect_pan(&dev);
-    }
-    Ok(())
+    let device = Arc::new(Mutex::new(Device::new(address)));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let result = runtime.block_on(async {
+        let service = QuadernoServer::new(device.clone()).serve(rmcp::transport::stdio()).await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    });
+    // `DeviceClient` (reqwest の blocking クライアント) は非同期のコンテキストの外で破棄する。
+    drop(runtime);
+    device.lock().unwrap_or_else(PoisonError::into_inner).disconnect();
+    result
 }
 
-struct Server {
+// ----- 端末への接続 ---------------------------------------------------------
+
+/// 端末への接続。通信はブロッキングなので、ツールの呼び出しごとに `spawn_blocking` の中で使う。
+struct Device {
     /// `--connect` で指定したアドレス。なければ検索する。
     address: Option<String>,
     client: Option<Arc<DeviceClient>>,
     /// このサーバーが確立した Bluetooth PAN のリンク。
     bt_link: Option<BluetoothDevice>,
-    protocol_version: &'static str,
 }
 
-impl Server {
+impl Device {
     fn new(address: Option<String>) -> Self {
-        Self { address, client: None, bt_link: None, protocol_version: PROTOCOL_VERSIONS[0] }
+        Self { address, client: None, bt_link: None }
     }
 
-    /// 1 行のメッセージを処理し、返す応答 (通知には返さない) を返す。
-    fn handle_line(&mut self, line: &str) -> Option<Value> {
-        let message: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => return Some(error_response(Value::Null, -32700, &format!("Parse error: {e}"))),
-        };
-        let method = message.get("method").and_then(Value::as_str);
-        let Some(id) = message.get("id").cloned() else {
-            // 通知 (`notifications/initialized` など) と、クライアントからの応答には返さない。
-            return None;
-        };
-        let Some(method) = method else {
-            return Some(error_response(id, -32600, "Invalid Request"));
-        };
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let result = match method {
-            "initialize" => Ok(self.initialize(&params)),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
-            "tools/call" => self.call_tool(&params),
-            _ => return Some(error_response(id, -32601, &format!("Method not found: {method}"))),
-        };
-        Some(match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(e) => error_response(id, -32602, &format!("{e:#}")),
-        })
-    }
-
-    fn initialize(&mut self, params: &Value) -> Value {
-        let requested = params.get("protocolVersion").and_then(Value::as_str);
-        self.protocol_version =
-            PROTOCOL_VERSIONS.into_iter().find(|v| Some(*v) == requested).unwrap_or(PROTOCOL_VERSIONS[0]);
-        json!({
-            "protocolVersion": self.protocol_version,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "quaderno4linux", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": INSTRUCTIONS,
-        })
-    }
-
-    /// `tools/call`。ツールの実行に失敗したときはプロトコルのエラーではなく、`isError` の結果を返す。
-    fn call_tool(&mut self, params: &Value) -> Result<Value> {
-        let name = params.get("name").and_then(Value::as_str).context("name がありません")?;
-        if !tools().iter().any(|t| t["name"] == name) {
-            bail!("不明なツールです: {name}");
+    /// 端末に接続して `f` を実行する。
+    fn call(&mut self, f: impl FnOnce(&DeviceClient) -> Result<String>) -> Result<String> {
+        let client = self.client()?;
+        let result = f(&client);
+        if let Err(e) = &result
+            && matches!(e.downcast_ref::<Error>(), Some(Error::Http(_) | Error::Auth(_)))
+        {
+            // 端末が離れた (スタンバイ、USB を抜いたなど) なら、次の呼び出しで接続し直す。
+            self.client = None;
         }
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        let result = self.client().and_then(|client| {
-            let result = run_tool(&client, name, &args);
-            if let Err(e) = &result
-                && is_connection_error(e)
-            {
-                // 端末が離れた (スタンバイ、USB を抜いたなど) なら、次の呼び出しで接続し直す。
-                self.client = None;
-            }
-            result
-        });
-        Ok(match result {
-            Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
-            Err(e) => {
-                log::warn!("{name} に失敗しました: {e:#}");
-                json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true })
-            }
-        })
+        result
     }
 
     fn client(&mut self) -> Result<Arc<DeviceClient>> {
@@ -181,6 +126,13 @@ impl Server {
             }
         }
     }
+
+    fn disconnect(&mut self) {
+        self.client = None;
+        if let Some(dev) = self.bt_link.take() {
+            bluetooth::disconnect_pan(&dev);
+        }
+    }
 }
 
 /// USB で接続された端末を USB Ethernet モードに切り替えて探す。
@@ -197,221 +149,243 @@ fn find_usb_device() -> Result<DeviceAddress> {
     bail!("USB で接続した端末が応答しません")
 }
 
-fn error_response(id: Value, code: i32, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-}
-
-fn is_connection_error(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<Error>(), Some(Error::Http(_) | Error::Auth(_)))
-}
-
 // ----- ツール ---------------------------------------------------------------
+//
+// ツールと引数のドキュメントコメントは、そのままクライアントに渡す説明になる。
 
-fn tools() -> Vec<Value> {
-    let path = json!({ "type": "string", "description": "端末上のパス (例: `Document/Notes/a.pdf`)" });
-    let folder = json!({ "type": "string", "description": "端末上のフォルダのパス (例: `Document/Notes`)" });
-    vec![
-        json!({
-            "name": "device_info",
-            "title": "端末の情報",
-            "description": "接続している端末の名前、ファームウェアのバージョン、バッテリー残量、ストレージの空き容量を返します。",
-            "inputSchema": { "type": "object", "properties": {} },
-            "annotations": { "readOnlyHint": true },
-        }),
-        json!({
-            "name": "list",
-            "title": "フォルダの中身の一覧",
-            "description": "フォルダの中の文書とフォルダを一覧します。各項目のパス、種類、大きさ、ページ数、更新日時を JSON で返します。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "フォルダのパス。省略するとルート (`Document`)" },
-                    "recursive": { "type": "boolean", "description": "サブフォルダの中身も含める (既定は false)" },
-                },
-            },
-            "annotations": { "readOnlyHint": true },
-        }),
-        json!({
-            "name": "download",
-            "title": "ダウンロード",
-            "description": "文書、またはフォルダ全体をローカルのディレクトリにダウンロードし、保存したパスを返します。同じ名前のファイルは上書きします。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": path,
-                    "local_dir": { "type": "string", "description": "保存先のローカルのディレクトリ (絶対パス)。なければ作成する" },
-                },
-                "required": ["path", "local_dir"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
-        }),
-        json!({
-            "name": "upload",
-            "title": "アップロード",
-            "description": "ローカルの PDF ファイル、またはディレクトリ全体を端末のフォルダにアップロードします。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "local_path": { "type": "string", "description": "アップロードするローカルのファイルかディレクトリ (絶対パス)" },
-                    "folder": { "type": "string", "description": "アップロード先の端末上のフォルダ。省略するとルート (`Document`)" },
-                },
-                "required": ["local_path"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
-        }),
-        json!({
-            "name": "create_folder",
-            "title": "フォルダの作成",
-            "description": "端末にフォルダを作成します。親フォルダは先に存在している必要があります。",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": { "type": "string", "description": "作成するフォルダのパス (例: `Document/Notes/2026`)" } },
-                "required": ["path"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
-        }),
-        json!({
-            "name": "rename",
-            "title": "名前の変更",
-            "description": "文書またはフォルダの名前を変更します (フォルダは移動しません)。",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": path, "new_name": { "type": "string", "description": "新しい名前 (`/` は使えない)" } },
-                "required": ["path", "new_name"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
-        }),
-        json!({
-            "name": "move",
-            "title": "移動",
-            "description": "文書またはフォルダを別のフォルダに (名前はそのままで) 移動します。",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": path, "dest_folder": folder },
-                "required": ["path", "dest_folder"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
-        }),
-        json!({
-            "name": "copy",
-            "title": "コピー",
-            "description": "文書またはフォルダ (中身ごと) を別のフォルダにコピーします。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": path,
-                    "dest_folder": folder,
-                    "new_name": { "type": "string", "description": "コピーの名前。省略すると元と同じ名前" },
-                },
-                "required": ["path", "dest_folder"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
-        }),
-        json!({
-            "name": "delete",
-            "title": "削除",
-            "description": "文書、またはフォルダを中身ごと削除します。端末にはごみ箱がないので、元に戻せません。",
-            "inputSchema": { "type": "object", "properties": { "path": path }, "required": ["path"] },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true },
-        }),
-    ]
+#[derive(Deserialize, JsonSchema)]
+struct ListParams {
+    /// フォルダのパス。省略するとルート (`Document`)
+    path: Option<String>,
+    /// サブフォルダの中身も含める (既定は false)
+    recursive: Option<bool>,
 }
 
-/// ツールを実行し、結果の文章を返す。
-fn run_tool(client: &DeviceClient, name: &str, args: &Value) -> Result<String> {
-    match name {
-        "device_info" => {
-            let info = quaderno_core::device_information(client.address(), Duration::from_secs(5)).unwrap_or_default();
-            let battery = client.battery()?;
-            let storage = client.storage()?;
-            let info = json!({
-                "name": info.display_name(),
-                "address": client.address().to_string(),
-                "firmware_version": client.firmware_version()?,
-                "battery_percent": battery.level,
-                "battery_plugged": battery.plugged,
-                "storage_capacity": storage.capacity.map(format_size),
-                "storage_available": storage.available.map(format_size),
-            });
-            Ok(serde_json::to_string_pretty(&info)?)
-        }
-        "list" => {
-            let folder = folder_id(client, opt_str(args, "path").unwrap_or(ROOT_NAME))?;
-            let entries = if args.get("recursive").and_then(Value::as_bool).unwrap_or(false) {
-                client.walk(&folder)?
-            } else {
-                client.list_folder(&folder)?
-            };
-            let list: Vec<Value> = entries.iter().map(entry_json).collect();
-            Ok(serde_json::to_string_pretty(&list)?)
-        }
-        "download" => {
-            let entry = resolve(client, str_arg(args, "path")?)?;
-            let dir = local_path(str_arg(args, "local_dir")?)?;
-            std::fs::create_dir_all(&dir).with_context(|| format!("{} を作成できません", dir.display()))?;
-            let saved = client.download_entry(&entry, &dir, &no_progress())?;
-            Ok(format!("{} を {} に保存しました", entry.entry_path, saved.display()))
-        }
-        "upload" => {
-            let local = local_path(str_arg(args, "local_path")?)?;
-            let folder_path = normalize(opt_str(args, "folder").unwrap_or(ROOT_NAME))?;
-            let folder = folder_id(client, &folder_path)?;
-            if local.is_dir() {
-                client.upload_dir(&local, &folder, &no_progress())?;
-            } else if local.is_file() {
-                if !local.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-                    bail!("端末に保存できるのは PDF だけです: {}", local.display());
-                }
-                client.upload_file(&local, &folder, &no_progress())?;
-            } else {
-                bail!("{} が見つかりません", local.display());
-            }
-            let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Ok(format!("{} を {folder_path}/{name} にアップロードしました", local.display()))
-        }
-        "create_folder" => {
-            let path = normalize(str_arg(args, "path")?)?;
-            let (parent, name) = path.rsplit_once('/').context("ルートフォルダは作成できません")?;
-            client.create_folder(&folder_id(client, parent)?, name)?;
-            Ok(format!("{path} を作成しました"))
-        }
-        "rename" => {
-            let entry = resolve(client, str_arg(args, "path")?)?;
-            let new_name = str_arg(args, "new_name")?;
-            if new_name.is_empty() || new_name.contains('/') {
-                bail!("名前が不正です: {new_name}");
-            }
-            client.rename(&entry, new_name)?;
-            Ok(format!("{} の名前を {new_name} に変更しました", entry.entry_path))
-        }
-        "move" => {
-            let entry = resolve(client, str_arg(args, "path")?)?;
-            let dest = normalize(str_arg(args, "dest_folder")?)?;
-            client.move_to(&entry, &folder_id(client, &dest)?)?;
-            Ok(format!("{} を {dest} に移動しました", entry.entry_path))
-        }
-        "copy" => {
-            let entry = resolve(client, str_arg(args, "path")?)?;
-            let dest = normalize(str_arg(args, "dest_folder")?)?;
-            let new_name = opt_str(args, "new_name");
-            client.copy_to(&entry, &folder_id(client, &dest)?, new_name)?;
-            Ok(format!("{} を {dest}/{} にコピーしました", entry.entry_path, new_name.unwrap_or(&entry.entry_name)))
-        }
-        "delete" => {
-            let entry = resolve(client, str_arg(args, "path")?)?;
-            client.delete(&entry)?;
-            Ok(format!("{} を削除しました", entry.entry_path))
-        }
-        _ => Err(anyhow!("不明なツールです: {name}")),
+#[derive(Deserialize, JsonSchema)]
+struct DownloadParams {
+    /// 端末上のパス (例: `Document/Notes/a.pdf`)
+    path: String,
+    /// 保存先のローカルのディレクトリ (絶対パス)。なければ作成する
+    local_dir: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct UploadParams {
+    /// アップロードするローカルのファイルかディレクトリ (絶対パス)
+    local_path: String,
+    /// アップロード先の端末上のフォルダ。省略するとルート (`Document`)
+    folder: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PathParams {
+    /// 端末上のパス (例: `Document/Notes/a.pdf`)
+    path: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RenameParams {
+    /// 端末上のパス (例: `Document/Notes/a.pdf`)
+    path: String,
+    /// 新しい名前 (`/` は使えない)
+    new_name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MoveParams {
+    /// 端末上のパス (例: `Document/Notes/a.pdf`)
+    path: String,
+    /// 移動先の端末上のフォルダのパス (例: `Document/Notes`)
+    dest_folder: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CopyParams {
+    /// 端末上のパス (例: `Document/Notes/a.pdf`)
+    path: String,
+    /// コピー先の端末上のフォルダのパス (例: `Document/Notes`)
+    dest_folder: String,
+    /// コピーの名前。省略すると元と同じ名前
+    new_name: Option<String>,
+}
+
+#[derive(Clone)]
+struct QuadernoServer {
+    device: Arc<Mutex<Device>>,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl QuadernoServer {
+    fn new(device: Arc<Mutex<Device>>) -> Self {
+        Self { device, tool_router: Self::tool_router() }
+    }
+
+    /// バックグラウンドのスレッドで端末に接続して `f` を実行する。失敗はツールのエラー (`isError`)
+    /// として返す。
+    async fn run(
+        &self,
+        name: &str,
+        f: impl FnOnce(&DeviceClient) -> Result<String> + Send + 'static,
+    ) -> Result<String, String> {
+        let device = self.device.clone();
+        let result = tokio::task::spawn_blocking(move || device.lock().unwrap_or_else(PoisonError::into_inner).call(f))
+            .await
+            .unwrap_or_else(|e| Err(e.into()));
+        result.map_err(|e| {
+            log::warn!("{name} に失敗しました: {e:#}");
+            format!("{e:#}")
+        })
+    }
+
+    /// 接続している端末の名前、ファームウェアのバージョン、バッテリー残量、ストレージの空き容量を返します。
+    #[tool(annotations(title = "端末の情報", read_only_hint = true))]
+    async fn device_info(&self) -> Result<String, String> {
+        self.run("device_info", device_info).await
+    }
+
+    /// フォルダの中の文書とフォルダを一覧します。各項目のパス、種類、大きさ、ページ数、更新日時を JSON で返します。
+    #[tool(annotations(title = "フォルダの中身の一覧", read_only_hint = true))]
+    async fn list(&self, params: Parameters<ListParams>) -> Result<String, String> {
+        self.run("list", move |c| list(c, params.0)).await
+    }
+
+    /// 文書、またはフォルダ全体をローカルのディレクトリにダウンロードし、保存したパスを返します。同じ名前のファイルは上書きします。
+    #[tool(annotations(title = "ダウンロード", read_only_hint = false, destructive_hint = false))]
+    async fn download(&self, params: Parameters<DownloadParams>) -> Result<String, String> {
+        self.run("download", move |c| download(c, params.0)).await
+    }
+
+    /// ローカルの PDF ファイル、またはディレクトリ全体を端末のフォルダにアップロードします。
+    #[tool(annotations(title = "アップロード", read_only_hint = false, destructive_hint = false))]
+    async fn upload(&self, params: Parameters<UploadParams>) -> Result<String, String> {
+        self.run("upload", move |c| upload(c, params.0)).await
+    }
+
+    /// 端末にフォルダを作成します。親フォルダは先に存在している必要があります。
+    #[tool(annotations(title = "フォルダの作成", read_only_hint = false, destructive_hint = false))]
+    async fn create_folder(&self, params: Parameters<PathParams>) -> Result<String, String> {
+        self.run("create_folder", move |c| create_folder(c, params.0)).await
+    }
+
+    /// 文書またはフォルダの名前を変更します (フォルダは移動しません)。
+    #[tool(annotations(title = "名前の変更", read_only_hint = false, destructive_hint = false))]
+    async fn rename(&self, params: Parameters<RenameParams>) -> Result<String, String> {
+        self.run("rename", move |c| rename(c, params.0)).await
+    }
+
+    /// 文書またはフォルダを別のフォルダに (名前はそのままで) 移動します。
+    #[tool(name = "move", annotations(title = "移動", read_only_hint = false, destructive_hint = false))]
+    async fn move_entry(&self, params: Parameters<MoveParams>) -> Result<String, String> {
+        self.run("move", move |c| move_entry(c, params.0)).await
+    }
+
+    /// 文書またはフォルダ (中身ごと) を別のフォルダにコピーします。
+    #[tool(annotations(title = "コピー", read_only_hint = false, destructive_hint = false))]
+    async fn copy(&self, params: Parameters<CopyParams>) -> Result<String, String> {
+        self.run("copy", move |c| copy(c, params.0)).await
+    }
+
+    /// 文書、またはフォルダを中身ごと削除します。端末にはごみ箱がないので、元に戻せません。
+    #[tool(annotations(title = "削除", read_only_hint = false, destructive_hint = true))]
+    async fn delete(&self, params: Parameters<PathParams>) -> Result<String, String> {
+        self.run("delete", move |c| delete(c, params.0)).await
     }
 }
 
-fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for QuadernoServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("quaderno4linux", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
 }
 
-fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    opt_str(args, key).with_context(|| format!("引数 {key} がありません"))
+fn device_info(client: &DeviceClient) -> Result<String> {
+    let info = quaderno_core::device_information(client.address(), Duration::from_secs(5)).unwrap_or_default();
+    let battery = client.battery()?;
+    let storage = client.storage()?;
+    let info = json!({
+        "name": info.display_name(),
+        "address": client.address().to_string(),
+        "firmware_version": client.firmware_version()?,
+        "battery_percent": battery.level,
+        "battery_plugged": battery.plugged,
+        "storage_capacity": storage.capacity.map(format_size),
+        "storage_available": storage.available.map(format_size),
+    });
+    Ok(serde_json::to_string_pretty(&info)?)
+}
+
+fn list(client: &DeviceClient, p: ListParams) -> Result<String> {
+    let folder = folder_id(client, p.path.as_deref().unwrap_or(ROOT_NAME))?;
+    let entries = if p.recursive.unwrap_or(false) { client.walk(&folder)? } else { client.list_folder(&folder)? };
+    let list: Vec<Value> = entries.iter().map(entry_json).collect();
+    Ok(serde_json::to_string_pretty(&list)?)
+}
+
+fn download(client: &DeviceClient, p: DownloadParams) -> Result<String> {
+    let entry = resolve(client, &p.path)?;
+    let dir = local_path(&p.local_dir)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("{} を作成できません", dir.display()))?;
+    let saved = client.download_entry(&entry, &dir, &no_progress())?;
+    Ok(format!("{} を {} に保存しました", entry.entry_path, saved.display()))
+}
+
+fn upload(client: &DeviceClient, p: UploadParams) -> Result<String> {
+    let local = local_path(&p.local_path)?;
+    let folder_path = normalize(p.folder.as_deref().unwrap_or(ROOT_NAME))?;
+    let folder = folder_id(client, &folder_path)?;
+    if local.is_dir() {
+        client.upload_dir(&local, &folder, &no_progress())?;
+    } else if local.is_file() {
+        if !local.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+            bail!("端末に保存できるのは PDF だけです: {}", local.display());
+        }
+        client.upload_file(&local, &folder, &no_progress())?;
+    } else {
+        bail!("{} が見つかりません", local.display());
+    }
+    let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(format!("{} を {folder_path}/{name} にアップロードしました", local.display()))
+}
+
+fn create_folder(client: &DeviceClient, p: PathParams) -> Result<String> {
+    let path = normalize(&p.path)?;
+    let (parent, name) = path.rsplit_once('/').context("ルートフォルダは作成できません")?;
+    client.create_folder(&folder_id(client, parent)?, name)?;
+    Ok(format!("{path} を作成しました"))
+}
+
+fn rename(client: &DeviceClient, p: RenameParams) -> Result<String> {
+    let entry = resolve(client, &p.path)?;
+    if p.new_name.is_empty() || p.new_name.contains('/') {
+        bail!("名前が不正です: {}", p.new_name);
+    }
+    client.rename(&entry, &p.new_name)?;
+    Ok(format!("{} の名前を {} に変更しました", entry.entry_path, p.new_name))
+}
+
+fn move_entry(client: &DeviceClient, p: MoveParams) -> Result<String> {
+    let entry = resolve(client, &p.path)?;
+    let dest = normalize(&p.dest_folder)?;
+    client.move_to(&entry, &folder_id(client, &dest)?)?;
+    Ok(format!("{} を {dest} に移動しました", entry.entry_path))
+}
+
+fn copy(client: &DeviceClient, p: CopyParams) -> Result<String> {
+    let entry = resolve(client, &p.path)?;
+    let dest = normalize(&p.dest_folder)?;
+    let new_name = p.new_name.as_deref().filter(|n| !n.is_empty());
+    client.copy_to(&entry, &folder_id(client, &dest)?, new_name)?;
+    Ok(format!("{} を {dest}/{} にコピーしました", entry.entry_path, new_name.unwrap_or(&entry.entry_name)))
+}
+
+fn delete(client: &DeviceClient, p: PathParams) -> Result<String> {
+    let entry = resolve(client, &p.path)?;
+    client.delete(&entry)?;
+    Ok(format!("{} を削除しました", entry.entry_path))
 }
 
 /// `Notes/a.pdf`、`/Notes/a.pdf`、`Document/Notes/a.pdf` を `Document/Notes/a.pdf` にそろえる。
@@ -433,7 +407,7 @@ fn resolve(client: &DeviceClient, path: &str) -> Result<Entry> {
         bail!("ルートフォルダ ({ROOT_NAME}) は操作できません");
     }
     client.resolve_path(&path).map_err(|e| match e.status() {
-        Some(404) => anyhow!("{path} が見つかりません"),
+        Some(404) => anyhow::anyhow!("{path} が見つかりません"),
         _ => e.into(),
     })
 }
@@ -484,12 +458,11 @@ mod tests {
 
     use quaderno_core::Registration;
     use quaderno_mock::MockDevice;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::service::RunningService;
+    use rmcp::{RoleClient, ServiceExt};
 
     use super::*;
-
-    fn read(path: &std::path::Path) -> Vec<u8> {
-        std::fs::read(path).unwrap()
-    }
 
     #[test]
     fn normalize_paths() {
@@ -502,15 +475,12 @@ mod tests {
         assert!(normalize("Notes/../a.pdf").is_err());
     }
 
-    fn call(server: &mut Server, id: u64, name: &str, arguments: Value) -> (bool, String) {
-        let request = json!({
-            "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": { "name": name, "arguments": arguments },
-        });
-        let response = server.handle_line(&request.to_string()).expect("response");
-        assert_eq!(response["id"], id);
-        let result = &response["result"];
-        (result["isError"].as_bool().unwrap(), result["content"][0]["text"].as_str().unwrap().to_string())
+    /// ツールを呼び、`(isError, 結果の文章)` を返す。
+    async fn call(client: &RunningService<RoleClient, ()>, name: &'static str, args: Value) -> (bool, String) {
+        let params = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+        let result = client.call_tool(params).await.expect("call_tool");
+        let text = result.content[0].as_text().expect("text").text.clone();
+        (result.is_error.unwrap_or(false), text)
     }
 
     #[test]
@@ -523,51 +493,65 @@ mod tests {
         let notes = device.add_folder(ROOT_FOLDER_ID, "Notes");
         device.add_document(&notes, "a.pdf", b"%PDF a");
 
-        let mut server = Server::new(None);
-        server.client = Some(Arc::new(DeviceClient::connect(addr, creds).expect("auth")));
-
-        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } });
-        let response = server.handle_line(&init.to_string()).unwrap();
-        assert_eq!(response["result"]["protocolVersion"], "2025-03-26");
-        assert!(server.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
-        let response = server.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), tools().len());
-        let response = server.handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#).unwrap();
-        assert_eq!(response["error"]["code"], -32601);
-        assert_eq!(server.handle_line("{").unwrap()["error"]["code"], -32700);
-
-        let (err, text) = call(&mut server, 10, "list", json!({ "recursive": true }));
-        assert!(!err, "{text}");
-        let list: Vec<Value> = serde_json::from_str(&text).unwrap();
-        let paths: Vec<&str> = list.iter().map(|e| e["path"].as_str().unwrap()).collect();
-        assert_eq!(paths, ["Document/Notes", "Document/Notes/a.pdf"]);
-
-        assert!(!call(&mut server, 11, "create_folder", json!({ "path": "Notes/2026" })).0);
-        assert!(!call(&mut server, 12, "copy", json!({ "path": "Notes/a.pdf", "dest_folder": "Notes/2026" })).0);
-        assert!(!call(&mut server, 13, "rename", json!({ "path": "Notes/a.pdf", "new_name": "b.pdf" })).0);
-        assert!(!call(&mut server, 14, "move", json!({ "path": "Notes/b.pdf", "dest_folder": "/" })).0);
-
+        // reqwest の blocking クライアントは非同期のコンテキストの外で作る。
+        let mut connection = Device::new(None);
+        connection.client = Some(Arc::new(DeviceClient::connect(addr, creds).expect("auth")));
+        let connection = Arc::new(Mutex::new(connection));
         let tmp = tempfile::tempdir().unwrap();
         let local = tmp.path().join("up.pdf");
         std::fs::write(&local, b"%PDF up").unwrap();
-        let (err, text) = call(&mut server, 15, "upload", json!({ "local_path": local, "folder": "Notes" }));
-        assert!(!err, "{text}");
-        let (err, text) = call(&mut server, 16, "upload", json!({ "local_path": tmp.path().join("missing.pdf") }));
-        assert!(err && text.contains("見つかりません"), "{text}");
-
         let out = tmp.path().join("out");
-        let (err, text) = call(&mut server, 17, "download", json!({ "path": "Document/Notes", "local_dir": out }));
-        assert!(!err, "{text}");
-        assert_eq!(read(&out.join("Notes/2026/a.pdf")), b"%PDF a");
-        assert_eq!(read(&out.join("Notes/up.pdf")), b"%PDF up");
 
-        assert!(!call(&mut server, 18, "delete", json!({ "path": "Notes/2026" })).0);
-        let (err, text) = call(&mut server, 19, "delete", json!({ "path": "Notes/2026" }));
-        assert!(err && text.contains("見つかりません"), "{text}");
-        let (err, _) = call(&mut server, 20, "delete", json!({ "path": "Document" }));
-        assert!(err);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+            let server = QuadernoServer::new(connection.clone());
+            tokio::spawn(async move { server.serve(server_io).await.unwrap().waiting().await });
+            let client = ().serve(client_io).await.expect("initialize");
 
+            let info = client.peer_info().expect("server info");
+            assert_eq!(info.server_info.as_ref().unwrap().name, "quaderno4linux");
+            let tools = client.list_all_tools().await.unwrap();
+            let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                ["copy", "create_folder", "delete", "device_info", "download", "list", "move", "rename", "upload"]
+            );
+            let delete = tools.iter().find(|t| t.name == "delete").unwrap();
+            assert_eq!(delete.annotations.as_ref().unwrap().destructive_hint, Some(true));
+
+            let (err, text) = call(&client, "list", json!({ "recursive": true })).await;
+            assert!(!err, "{text}");
+            let list: Vec<Value> = serde_json::from_str(&text).unwrap();
+            let paths: Vec<&str> = list.iter().map(|e| e["path"].as_str().unwrap()).collect();
+            assert_eq!(paths, ["Document/Notes", "Document/Notes/a.pdf"]);
+
+            for (name, args) in [
+                ("create_folder", json!({ "path": "Notes/2026" })),
+                ("copy", json!({ "path": "Notes/a.pdf", "dest_folder": "Notes/2026" })),
+                ("rename", json!({ "path": "Notes/a.pdf", "new_name": "b.pdf" })),
+                ("move", json!({ "path": "Notes/b.pdf", "dest_folder": "/" })),
+                ("upload", json!({ "local_path": local, "folder": "Notes" })),
+                ("download", json!({ "path": "Document/Notes", "local_dir": out })),
+                ("delete", json!({ "path": "Notes/2026" })),
+            ] {
+                let (err, text) = call(&client, name, args).await;
+                assert!(!err, "{name}: {text}");
+            }
+
+            let (err, text) = call(&client, "upload", json!({ "local_path": tmp.path().join("missing.pdf") })).await;
+            assert!(err && text.contains("見つかりません"), "{text}");
+            let (err, text) = call(&client, "delete", json!({ "path": "Notes/2026" })).await;
+            assert!(err && text.contains("見つかりません"), "{text}");
+            assert!(call(&client, "delete", json!({ "path": "Document" })).await.0);
+
+            client.cancel().await.unwrap();
+        });
+        drop(runtime);
+
+        assert_eq!(std::fs::read(out.join("Notes/2026/a.pdf")).unwrap(), b"%PDF a");
+        assert_eq!(std::fs::read(out.join("Notes/up.pdf")).unwrap(), b"%PDF up");
         let mut docs: Vec<String> = device.documents().into_keys().collect();
         docs.sort();
         assert_eq!(docs, ["Document/Notes/up.pdf", "Document/b.pdf"]);
