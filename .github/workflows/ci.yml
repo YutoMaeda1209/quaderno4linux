@@ -30,7 +30,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # ビルドはランナーの Rust ではなく、DevContainer の中の Rust で行う。既定ではランナー側の Rust
+      # の環境がキーに入り、ランナーイメージの版ごとにキャッシュが分かれて効かなくなるので、外す。
+      # そうすると Cargo.lock のハッシュもキーから外れて、依存を更新してもキャッシュが保存されなく
+      # なるので、DevContainer の定義と合わせてキーに入れる。
       - uses: Swatinem/rust-cache@v2
+        with:
+          add-rust-environment-hash-key: false
+          key: ${{ hashFiles('.devcontainer/**', 'Cargo.lock') }}
       - uses: devcontainers/ci@v0.3
         with:
           imageName: ${{ env.IMAGE }}
