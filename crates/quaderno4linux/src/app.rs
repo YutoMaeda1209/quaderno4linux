@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cloud::SyncState;
 use anyhow::Context as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::group_box::GroupBox;
@@ -13,7 +14,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::table::TableState;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, TitleBar, h_flex, v_flex};
-use gpui_kit::{ClickEvent, Context, Entity, FocusHandle, Focusable, StyleRefinement, Window, div, prelude::*, px};
+use gpui_kit::{
+    Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, ScrollHandle, StyleRefinement, Window, black, canvas,
+    div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, transparent_black,
+};
 use quaderno_core::bluetooth::{self, BluetoothDevice};
 use quaderno_core::usb::UsbNetMode;
 use quaderno_core::{
@@ -21,10 +25,13 @@ use quaderno_core::{
     Registration, Transport, format_size, usb,
 };
 
+use crate::cloud::SyncSettings;
 use crate::explorer::EntryTable;
 use crate::tasks::TaskProgress;
 
 pub const CONTEXT: &str = "QuadernoApp";
+/// GitHub Pages で公開しているプライバシーポリシー (`docs/privacy.md`)。
+const PRIVACY_POLICY_URL: &str = "https://yutomaeda1209.github.io/quaderno4linux/privacy.html";
 
 pub mod actions {
     gpui_kit::actions!(
@@ -53,7 +60,13 @@ pub mod actions {
 /// 端末との接続の状態。
 pub enum Connection {
     Disconnected,
-    Connected { client: Arc<DeviceClient>, name: String, status: String },
+    /// `device_id` は端末のシリアル番号 (わからなければアドレス)。端末ごとの同期の状態を分けるのに使う。
+    Connected {
+        client: Arc<DeviceClient>,
+        name: String,
+        status: String,
+        device_id: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,7 +110,17 @@ pub struct QuadernoApp {
     pub anchor: Option<usize>,
     pub cursor: Option<usize>,
     pub clipboard: Option<Clipboard>,
+    /// クラウドにだけある項目。一覧で `entries` のあとに表示する。
+    pub cloud_only: Vec<crate::cloud::CloudOnlyItem>,
     pub table: Entity<TableState<EntryTable>>,
+
+    pub sync_settings: SyncSettings,
+    /// 接続中の端末の、前回の同期の状態。同期がオフなら `None`。
+    pub sync_state: Option<SyncState>,
+
+    /// サイドバーと「見つかった端末」の一覧のスクロール位置。続きがあることを示す影に使う。
+    pub sidebar_scroll: ScrollHandle,
+    pub device_list_scroll: ScrollHandle,
 
     pub busy: Option<TaskProgress>,
     pub log: Vec<String>,
@@ -116,6 +139,7 @@ impl QuadernoApp {
                 None
             }
         };
+        let sync_settings = SyncSettings::load(store.dir());
         let focus_handle = cx.focus_handle();
         let app = cx.weak_entity();
         let table = cx.new(|cx| {
@@ -143,7 +167,12 @@ impl QuadernoApp {
             anchor: None,
             cursor: None,
             clipboard: None,
+            cloud_only: Vec::new(),
             table,
+            sync_settings,
+            sync_state: None,
+            sidebar_scroll: ScrollHandle::new(),
+            device_list_scroll: ScrollHandle::new(),
             busy: None,
             log,
             next_toast_id: 0,
@@ -339,18 +368,20 @@ impl QuadernoApp {
                 let info = quaderno_core::device_information(&addr, Duration::from_secs(5)).unwrap_or_default();
                 let client = DeviceClient::connect(addr, credentials)?;
                 let name = info.display_name();
+                let device_id = info.serial_number.clone().unwrap_or_else(|| addr.to_string());
                 let status = device_status(&client);
                 let entries = client.list_root()?;
-                Ok((Arc::new(client), name, status, entries))
+                Ok((Arc::new(client), name, status, device_id, entries))
             },
             move |this, result, window, cx| match result {
-                Ok((client, name, status, entries)) => {
+                Ok((client, name, status, device_id, entries)) => {
                     this.push_log(format!("{name} に接続しました ({addr})"));
                     this.watch_connection(client.clone(), window, cx);
-                    this.connection = Connection::Connected { client, name, status };
+                    this.connection = Connection::Connected { client, name, status, device_id };
                     this.path.truncate(1);
                     this.set_entries(entries);
                     window.focus(&this.focus_handle, cx);
+                    this.sync_after_connect(window, cx);
                 }
                 Err(e) => {
                     if matches!(e.downcast_ref::<Error>(), Some(Error::Auth(_))) {
@@ -377,7 +408,9 @@ impl QuadernoApp {
             cx.background_executor().spawn(async move { bluetooth::disconnect_pan(&dev) }).detach();
         }
         self.connection = Connection::Disconnected;
+        self.sync_state = None;
         self.entries.clear();
+        self.cloud_only.clear();
         self.selection.clear();
         self.path.truncate(1);
         self.push_log("切断しました");
@@ -517,6 +550,7 @@ impl QuadernoApp {
         let busy = self.busy.is_some();
         let connected = matches!(self.connection, Connection::Connected { .. });
         let bluetooth_section = self.render_bluetooth(busy || connected, cx);
+        let sync_section = self.render_sync_section(busy, cx);
         let theme = cx.theme();
 
         let devices = self.devices.iter().enumerate().map(|(i, d)| {
@@ -592,9 +626,9 @@ impl QuadernoApp {
 
         let device_list = v_flex()
             .id("devices")
+            .track_scroll(&self.device_list_scroll)
+            .size_full()
             .gap_1()
-            .flex_1()
-            .min_h_0()
             .overflow_y_scroll()
             .when(self.devices.is_empty(), |el| {
                 el.child(
@@ -623,13 +657,12 @@ impl QuadernoApp {
             }),
         );
 
-        v_flex()
-            .w(px(280.))
-            .h_full()
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
+        // ウィンドウが低いと欄が入りきらないので、サイドバーごとスクロールできるようにする。
+        let sidebar = v_flex()
+            .id("sidebar")
+            .track_scroll(&self.sidebar_scroll)
+            .size_full()
+            .overflow_y_scroll()
             .p_3()
             .gap_4()
             .child(
@@ -652,8 +685,35 @@ impl QuadernoApp {
                     ),
                 ),
             )
-            .child(section("devices-section", "見つかった端末").flex_1().min_h_0().child(device_list))
-            .child(section("pairing", "ペアリング").child(pairing_status).child(h_flex().child(pair_button)))
+            // 一覧は残りの高さに合わせて伸び縮みする。縮みすぎて中身が下の欄に重ならないよう、最小の高さ
+            // を付け、はみ出した分は切り取る。
+            .child(
+                section("devices-section", "見つかった端末")
+                    .flex_1()
+                    .min_h(px(DEVICE_LIST_MIN_HEIGHT))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(device_list)
+                            .child(scroll_shadows(&self.device_list_scroll)),
+                    ),
+            )
+            .child(section("cloud-sync", "クラウド同期").child(sync_section))
+            .child(section("pairing", "ペアリング").child(pairing_status).child(h_flex().child(pair_button)));
+
+        div()
+            .relative()
+            .w(px(280.))
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(sidebar)
+            .child(scroll_shadows(&self.sidebar_scroll))
     }
 
     fn render_bluetooth(&self, disabled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -714,6 +774,47 @@ impl QuadernoApp {
         bar
     }
 }
+
+/// スクロールの続きを示す影の高さ。
+const SCROLL_SHADOW_HEIGHT: f32 = 12.;
+
+/// `handle` で追っているスクロールできる要素に重ねて、まだ続きがある方向 (上と下) に影を描く。親は
+/// `relative()` にし、スクロールする要素と同じ大きさにしておく。描くたびにスクロール位置を読むので、
+/// スクロールしても表示が古いまま残らない。影はマウス操作を遮らない。
+pub fn scroll_shadows(handle: &ScrollHandle) -> impl IntoElement {
+    let handle = handle.clone();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scrolled = -handle.offset().y;
+            let remaining = handle.max_offset().y - scrolled;
+            let height = if bounds.size.height < px(SCROLL_SHADOW_HEIGHT * 2.) {
+                bounds.size.height / 2.
+            } else {
+                px(SCROLL_SHADOW_HEIGHT)
+            };
+            let shadow = black().opacity(0.18);
+            // 角度 180 度は上から下、0 度は下から上へのグラデーション。
+            let fade = |angle| {
+                linear_gradient(angle, linear_color_stop(shadow, 0.), linear_color_stop(transparent_black(), 1.))
+            };
+            if scrolled > px(0.5) {
+                let top = Bounds::new(bounds.origin, size(bounds.size.width, height));
+                window.paint_quad(fill(top, fade(180.)));
+            }
+            if remaining > px(0.5) {
+                let bottom =
+                    Bounds::new(point(bounds.origin.x, bounds.bottom() - height), size(bounds.size.width, height));
+                window.paint_quad(fill(bottom, fade(0.)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// 「見つかった端末」の欄の最小の高さ。見出しと、端末がないときの 2 行の説明が入る高さ。
+const DEVICE_LIST_MIN_HEIGHT: f32 = 110.;
 
 fn section(id: &'static str, title: &'static str) -> GroupBox {
     GroupBox::new()
@@ -812,11 +913,22 @@ impl Render for QuadernoApp {
                         .justify_between()
                         .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Quaderno4Linux"))
                         .child(
-                            Button::new("licenses")
-                                .label("ライセンス")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, window, cx| this.show_licenses(window, cx))),
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("privacy-policy")
+                                        .label("プライバシーポリシー")
+                                        .small()
+                                        .ghost()
+                                        .on_click(|_, _, cx| cx.open_url(PRIVACY_POLICY_URL)),
+                                )
+                                .child(
+                                    Button::new("licenses")
+                                        .label("ライセンス")
+                                        .small()
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, window, cx| this.show_licenses(window, cx))),
+                                ),
                         ),
                 ),
             )

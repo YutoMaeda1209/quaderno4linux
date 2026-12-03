@@ -1,0 +1,6 @@
+# GitHub Pages (https://yutomaeda1209.github.io/quaderno4linux/) の設定。
+# Google の OAuth 同意画面に登録するホームページとプライバシーポリシーを置く。
+title: Quaderno4Linux
+description: 富士通 QUADERNO を Linux から管理するデスクトップアプリ
+lang: ja
+theme: jekyll-theme-primer

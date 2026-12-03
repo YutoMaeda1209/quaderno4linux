@@ -28,6 +28,17 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml (v$version)"
             exit 1
           fi
+      # Google Drive との連携に使う OAuth クライアントをアプリに埋め込む。ないと連携できないアプリにな
+      # るので、リリースを止める。
+      - name: Check that the Google OAuth client is set
+        env:
+          QUADERNO_GOOGLE_CLIENT_ID: ${{ secrets.QUADERNO_GOOGLE_CLIENT_ID }}
+          QUADERNO_GOOGLE_CLIENT_SECRET: ${{ secrets.QUADERNO_GOOGLE_CLIENT_SECRET }}
+        run: |
+          if [ -z "$QUADERNO_GOOGLE_CLIENT_ID" ] || [ -z "$QUADERNO_GOOGLE_CLIENT_SECRET" ]; then
+            echo "::error::Set the QUADERNO_GOOGLE_CLIENT_ID and QUADERNO_GOOGLE_CLIENT_SECRET repository secrets"
+            exit 1
+          fi
       # ghcr.io のイメージ名は小文字でなければならない。
       - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}/devcontainer" >> "$GITHUB_ENV"
       - uses: docker/login-action@v4
@@ -37,6 +48,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       # テストは CI で実行済み。ここで debug ビルドもすると、release ビルドの途中でランナーのディスクが尽きる。
       - uses: devcontainers/ci@v0.3
+        env:
+          QUADERNO_GOOGLE_CLIENT_ID: ${{ secrets.QUADERNO_GOOGLE_CLIENT_ID }}
+          QUADERNO_GOOGLE_CLIENT_SECRET: ${{ secrets.QUADERNO_GOOGLE_CLIENT_SECRET }}
         with:
           imageName: ${{ env.IMAGE }}
           cacheFrom: ${{ env.IMAGE }}
@@ -44,6 +58,8 @@ jobs:
           env: |
             CARGO_TERM_COLOR
             CARGO_BUILD_WARNINGS
+            QUADERNO_GOOGLE_CLIENT_ID
+            QUADERNO_GOOGLE_CLIENT_SECRET
           runCmd: |
             set -e
             cargo build --release -p quaderno4linux
