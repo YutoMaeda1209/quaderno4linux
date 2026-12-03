@@ -295,22 +295,19 @@ pub struct GoogleDrive {
     token_http: Client,
     refresh_token: RefreshToken,
     folder: String,
-    keep_revisions: bool,
     access_token: Mutex<Option<(String, Instant)>>,
     /// 相対パスからフォルダ ID への対応。`""` は同期先フォルダ。
     folders: Mutex<HashMap<String, String>>,
 }
 
 impl GoogleDrive {
-    /// `keep_revisions` なら、アップロードで置き換える前の版を期限なしで残す。
-    pub fn new(client: OAuthClient, refresh_token: String, folder: String, keep_revisions: bool) -> Result<Self> {
+    pub fn new(client: OAuthClient, refresh_token: String, folder: String) -> Result<Self> {
         Ok(Self {
             http: http_client()?,
             oauth: client.build()?,
             token_http: token_client()?,
             refresh_token: RefreshToken::new(refresh_token),
             folder,
-            keep_revisions,
             access_token: Mutex::new(None),
             folders: Mutex::new(HashMap::new()),
         })
@@ -522,16 +519,7 @@ impl CloudStorage for GoogleDrive {
         replace: Option<&CloudEntry>,
         progress: &Progress,
     ) -> Result<CloudEntry> {
-        if self.keep_revisions {
-            match self.upload_file(local, path, replace, progress, true) {
-                Ok(entry) => return Ok(entry),
-                // 期限なしで残せる版は 1 ファイルにつき 200 まで。超えたら、版を残さずに保存する。
-                Err(e) => {
-                    log::warn!("版を残してアップロードできないため、版を残さずにアップロードします ({path}): {e:#}")
-                }
-            }
-        }
-        self.upload_file(local, path, replace, progress, false)
+        self.upload_file(local, path, replace, progress)
     }
 
     fn download(&self, entry: &CloudEntry, dest: &Path, progress: &Progress) -> Result<()> {
@@ -579,13 +567,11 @@ impl GoogleDrive {
         path: &str,
         replace: Option<&CloudEntry>,
         progress: &Progress,
-        keep_revision: bool,
     ) -> Result<CloudEntry> {
         let total = std::fs::metadata(local)?.len();
         // 大きなファイルも送れるよう、再開可能なアップロードを使う。最初のリクエストでメタデータを送
         // り、返されたセッションの URL に内容を送る。
-        let keep = if keep_revision { "true" } else { "false" };
-        let params = [("uploadType", "resumable"), ("fields", FILE_FIELDS), ("keepRevisionForever", keep)];
+        let params = [("uploadType", "resumable"), ("fields", FILE_FIELDS)];
         let session = match replace {
             Some(entry) => self.send(|http| {
                 Ok(http

@@ -72,18 +72,16 @@ pub struct GoogleDriveSettings {
     pub folder: String,
     /// Google アカウントと連携すると受け取る。
     pub refresh_token: Option<String>,
-    /// アップロードで置き換える前の版を、期限なしで Drive に残す。
-    pub keep_revisions: bool,
 }
 
 impl Default for GoogleDriveSettings {
     fn default() -> Self {
-        Self { folder: DEFAULT_FOLDER.into(), refresh_token: None, keep_revisions: false }
+        Self { folder: DEFAULT_FOLDER.into(), refresh_token: None }
     }
 }
 
 /// 同期の設定。`~/.config/quaderno4linux/sync.json` に保存する。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncSettings {
     pub enabled: bool,
@@ -91,6 +89,17 @@ pub struct SyncSettings {
     pub sync_on_connect: bool,
     pub provider: Provider,
     pub google_drive: GoogleDriveSettings,
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sync_on_connect: true,
+            provider: Provider::default(),
+            google_drive: GoogleDriveSettings::default(),
+        }
+    }
 }
 
 impl SyncSettings {
@@ -141,7 +150,7 @@ impl SyncSettings {
                 let s = &self.google_drive;
                 let token = s.refresh_token.clone().context("Google アカウントと連携していません")?;
                 let client = OAuthClient::built_in().context(NO_BUILT_IN_CLIENT)?;
-                Ok(Box::new(GoogleDrive::new(client, token, s.folder.clone(), s.keep_revisions)?))
+                Ok(Box::new(GoogleDrive::new(client, token, s.folder.clone())?))
             }
         }
     }
@@ -379,7 +388,6 @@ impl QuadernoApp {
                 folder: normalize_folder(&form.folder.read(cx).value()),
                 // 連携はダイアログのボタンでその場で保存している。
                 refresh_token: current.google_drive.refresh_token.clone(),
-                keep_revisions: *form.keep_revisions.read(cx),
             },
         };
         if new == *current {
@@ -470,7 +478,6 @@ impl QuadernoApp {
         };
         let url = auth.url().to_string();
         let folder = self.sync_settings.google_drive.folder.clone();
-        let keep_revisions = self.sync_settings.google_drive.keep_revisions;
         let started = self.run_task(
             "ブラウザで取り込む PDF を選んでください",
             window,
@@ -478,7 +485,7 @@ impl QuadernoApp {
             move |progress| {
                 let authorized = auth.finish(AUTHORIZATION_TIMEOUT)?;
                 progress.set_detail(format!("Google Drive の {folder} にコピーしています"));
-                let drive = GoogleDrive::new(client, authorized.refresh_token.clone(), folder.clone(), keep_revisions)?;
+                let drive = GoogleDrive::new(client, authorized.refresh_token.clone(), folder.clone())?;
                 let report = drive.import(&authorized.picked_file_ids)?;
                 Ok((authorized.refresh_token, folder, report))
             },
@@ -714,7 +721,6 @@ fn report_summary(report: &SyncReport) -> String {
 struct SyncForm {
     enabled: Entity<bool>,
     sync_on_connect: Entity<bool>,
-    keep_revisions: Entity<bool>,
     folder: Entity<InputState>,
     linked: Entity<bool>,
 }
@@ -726,7 +732,6 @@ impl SyncForm {
         Self {
             enabled: cx.new(|_| settings.enabled),
             sync_on_connect: cx.new(|_| settings.sync_on_connect),
-            keep_revisions: cx.new(|_| settings.google_drive.keep_revisions),
             folder,
             linked: cx.new(|_| settings.linked()),
         }
@@ -775,12 +780,6 @@ impl SyncForm {
             .child(
                 "このアプリが Google Drive に保存したファイルだけを同期します。Drive の画面やほかのアプリで入れた \
                  PDF は、サイドバーの「Drive から取り込む」で選ぶと、同期先フォルダにコピーして同期します。",
-            )
-            .child(
-                "Google Drive を端末の保管庫として使います。端末で削除したファイルは Drive に残り、ファイル一覧で\
-                 開くと端末に戻せます。Drive で削除したファイルも端末には残ります。端末で名前を変えたり移動したり\
-                 したファイルは、Drive でも同じようにします。ファイル一覧のスイッチで、項目ごとに同期するかを切り\
-                 替えられます。",
             );
 
         v_flex()
@@ -811,20 +810,6 @@ impl SyncForm {
                                 .child(switch("sync-on-connect", &self.sync_on_connect))
                                 .child(div().text_sm().child("端末に接続するたびに同期する")),
                         ),
-                    )
-                    .child(
-                        field()
-                            .label("変更前の版")
-                            .description(
-                                "端末で書き込みをしたファイルなどを上書きする前の版を、期限なしで Drive に残します。\
-                                 Drive の容量を使います。オフでも、Drive は古い版を 30 日間残します",
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(switch("keep-revisions", &self.keep_revisions))
-                                    .child(div().text_sm().child("変更前の版を期限なしで残す")),
-                            ),
                     ),
             )
             .child(note)
@@ -872,6 +857,7 @@ mod tests {
     fn missing_settings_use_defaults() {
         let settings: SyncSettings = serde_json::from_str("{\"enabled\": true}").unwrap();
         assert_eq!(settings.google_drive.folder, DEFAULT_FOLDER);
+        assert!(settings.sync_on_connect);
         assert!(!settings.ready());
     }
 }

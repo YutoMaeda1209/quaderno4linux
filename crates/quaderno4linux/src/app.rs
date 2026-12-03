@@ -648,10 +648,13 @@ impl QuadernoApp {
             }),
         );
 
+        // ウィンドウが低いと欄が入りきらないので、サイドバーごとスクロールできるようにする。
         v_flex()
+            .id("sidebar")
             .w(px(280.))
             .h_full()
             .flex_shrink_0()
+            .overflow_y_scroll()
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
@@ -677,7 +680,15 @@ impl QuadernoApp {
                     ),
                 ),
             )
-            .child(section("devices-section", "見つかった端末").flex_1().min_h_0().child(device_list))
+            // 一覧は残りの高さに合わせて伸び縮みする。縮みすぎて中身が下の欄に重ならないよう、最小の高さ
+            // を付け、はみ出した分は切り取る。
+            .child(
+                section("devices-section", "見つかった端末")
+                    .flex_1()
+                    .min_h(px(DEVICE_LIST_MIN_HEIGHT))
+                    .overflow_hidden()
+                    .child(device_list),
+            )
             .child(section("cloud-sync", "クラウド同期").child(sync_section))
             .child(section("pairing", "ペアリング").child(pairing_status).child(h_flex().child(pair_button)))
     }
@@ -740,6 +751,9 @@ impl QuadernoApp {
         bar
     }
 }
+
+/// 「見つかった端末」の欄の最小の高さ。見出しと、端末がないときの 2 行の説明が入る高さ。
+const DEVICE_LIST_MIN_HEIGHT: f32 = 110.;
 
 fn section(id: &'static str, title: &'static str) -> GroupBox {
     GroupBox::new()
