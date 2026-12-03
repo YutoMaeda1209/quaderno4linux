@@ -3,6 +3,7 @@
 //! `quaderno4linux mcp [--connect <address>]` で起動し、標準入出力で JSON-RPC 2.0 のメッセージ
 //! (1 行に 1 つ) をやり取りする。標準出力はプロトコル専用なので、ログは標準エラー出力とログファイル
 //! にだけ出す。端末には最初のツールの呼び出しで接続し、通信に失敗したら次の呼び出しで接続し直す。
+//! 端末を探すために Bluetooth PAN でつないだ場合は、終了するときに切断する。
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -10,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use quaderno_core::bluetooth::{self, BluetoothDevice};
 use quaderno_core::usb::{self, UsbNetMode};
 use quaderno_core::{
-    CredentialStore, DeviceAddress, DeviceClient, Entry, Error, ROOT_FOLDER_ID, format_size, no_progress,
+    CredentialStore, DeviceAddress, DeviceClient, Entry, Error, ROOT_FOLDER_ID, Transport, format_size, no_progress,
 };
 use serde_json::{Value, json};
 
@@ -42,6 +44,9 @@ pub fn run(address: Option<String>) -> Result<()> {
             stdout.flush()?;
         }
     }
+    if let Some(dev) = server.bt_link.take() {
+        bluetooth::disconnect_pan(&dev);
+    }
     Ok(())
 }
 
@@ -49,12 +54,14 @@ struct Server {
     /// `--connect` で指定したアドレス。なければ検索する。
     address: Option<String>,
     client: Option<Arc<DeviceClient>>,
+    /// このサーバーが確立した Bluetooth PAN のリンク。
+    bt_link: Option<BluetoothDevice>,
     protocol_version: &'static str,
 }
 
 impl Server {
     fn new(address: Option<String>) -> Self {
-        Self { address, client: None, protocol_version: PROTOCOL_VERSIONS[0] }
+        Self { address, client: None, bt_link: None, protocol_version: PROTOCOL_VERSIONS[0] }
     }
 
     /// 1 行のメッセージを処理し、返す応答 (通知には返さない) を返す。
@@ -132,39 +139,62 @@ impl Server {
             .context("端末とペアリングしていません。先に Quaderno4Linux のアプリで端末とペアリングしてください")?;
         let addr = match &self.address {
             Some(a) => DeviceAddress::parse(a)?,
-            None => find_device()?,
+            None => self.find_device()?,
         };
         log::info!("{addr} に接続します");
         let client = Arc::new(DeviceClient::connect(addr, credentials)?);
         self.client = Some(client.clone());
         Ok(client)
     }
-}
 
-/// ネットワーク (USB、Wi-Fi、Bluetooth PAN) 上の端末を探す。見つからず、USB で接続された端末が
-/// あれば、USB Ethernet モードに切り替えてから探し直す。
-fn find_device() -> Result<DeviceAddress> {
-    let mut found = quaderno_core::discover(Duration::from_millis(2500));
-    if found.is_empty() {
-        let state = usb::scan();
-        if state.serial_ports.is_empty() && state.interfaces.is_empty() {
-            bail!(
-                "端末が見つかりません。端末を USB で接続するか、同じネットワークにつないでください。アドレスは `--connect` でも指定できます"
-            );
+    /// ネットワーク (USB、Wi-Fi、Bluetooth PAN) 上の端末を探す。見つからなければ、USB で接続された
+    /// 端末を USB Ethernet モードに切り替えるか、ペアリング済みの端末と Bluetooth PAN でつなぐ。
+    fn find_device(&mut self) -> Result<DeviceAddress> {
+        let found = quaderno_core::discover(Duration::from_millis(2500));
+        if let Some(device) = found.iter().min_by_key(|d| d.transport) {
+            log::info!("{} ({}) が見つかりました", device.name(), device.transport.label());
+            return Ok(device.address);
         }
-        usb::ensure_ethernet(UsbNetMode::Rndis, Duration::from_secs(15))?;
-        // インターフェースが有効になってから、リンクローカルアドレスが使えるまで少しかかる。
-        for _ in 0..6 {
-            found = quaderno_core::discover(Duration::from_millis(1500));
-            if !found.is_empty() {
-                break;
+        let state = usb::scan();
+        if !state.serial_ports.is_empty() || !state.interfaces.is_empty() {
+            return find_usb_device();
+        }
+        let devices = bluetooth::paired_devices().unwrap_or_else(|e| {
+            log::info!("{e}");
+            Vec::new()
+        });
+        let Some(dev) = devices.into_iter().find(BluetoothDevice::is_quaderno) else {
+            bail!(
+                "端末が見つかりません。端末を USB で接続するか、同じネットワークにつなぐか、Bluetooth でペアリングしてください。アドレスは `--connect` でも指定できます"
+            );
+        };
+        log::info!("Bluetooth ({}) で接続します", dev.name);
+        let iface = bluetooth::connect_pan(&dev)?;
+        match bluetooth::locate_device(&iface) {
+            Ok(addr) => {
+                self.bt_link = Some(dev);
+                Ok(addr)
+            }
+            Err(e) => {
+                bluetooth::disconnect_pan(&dev);
+                Err(e.into())
             }
         }
     }
-    found.sort_by_key(|d| d.transport);
-    let device = found.first().context("端末が応答しません")?;
-    log::info!("{} ({}) が見つかりました", device.name(), device.transport.label());
-    Ok(device.address)
+}
+
+/// USB で接続された端末を USB Ethernet モードに切り替えて探す。
+fn find_usb_device() -> Result<DeviceAddress> {
+    usb::ensure_ethernet(UsbNetMode::Rndis, Duration::from_secs(15))?;
+    // インターフェースが有効になってから、リンクローカルアドレスが使えるまで少しかかる。
+    for _ in 0..6 {
+        let found = quaderno_core::discover(Duration::from_millis(1500));
+        if let Some(device) = found.iter().find(|d| d.transport == Transport::Usb) {
+            log::info!("{} (USB) が見つかりました", device.name());
+            return Ok(device.address);
+        }
+    }
+    bail!("USB で接続した端末が応答しません")
 }
 
 fn error_response(id: Value, code: i32, message: &str) -> Value {
