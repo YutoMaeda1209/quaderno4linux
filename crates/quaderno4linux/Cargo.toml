@@ -28,6 +28,7 @@ rust-embed = { version = "8", features = ["debug-embed"] }
 [dev-dependencies]
 # クラウド同期の E2E テストでモック端末を使う。
 quaderno-mock = { path = "../quaderno-mock" }
+tempfile = "3"
 
 [package.metadata.deb]
 maintainer = "Yuto Maeda <yuto.maeda@mendako.dev>"
