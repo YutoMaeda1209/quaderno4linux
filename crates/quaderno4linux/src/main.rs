@@ -4,6 +4,7 @@ mod app;
 mod cloud;
 mod dialogs;
 mod explorer;
+mod mcp;
 mod settings;
 mod tasks;
 mod update;
@@ -21,12 +22,20 @@ use gpui_kit::{
 use crate::app::QuadernoApp;
 
 fn main() {
-    init_logging();
-
     // `quaderno4linux --connect <address>` で起動するとすぐに接続する (quaderno-mock と組み合わせる
     // と便利)。
     let args: Vec<String> = std::env::args().collect();
     let initial_address = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1).cloned());
+
+    if args.get(1).is_some_and(|a| a == "mcp") {
+        init_logging("mcp.log");
+        if let Err(e) = mcp::run(initial_address) {
+            log::error!("MCP サーバーが異常終了しました: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    init_logging(LOG_FILE);
 
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -80,14 +89,21 @@ impl AssetSource for AppAssets {
     }
 }
 
+const LOG_FILE: &str = "quaderno4linux.log";
+
 /// `~/.local/state/quaderno4linux/quaderno4linux.log`。起動のたびに上書きする。
 pub fn log_file_path() -> Option<PathBuf> {
-    Some(dirs::state_dir()?.join("quaderno4linux").join("quaderno4linux.log"))
+    state_file(LOG_FILE)
 }
 
-/// 標準エラー出力と、作成できればログファイルにログを出力する。
-fn init_logging() {
-    let file = log_file_path().and_then(|path| {
+fn state_file(name: &str) -> Option<PathBuf> {
+    Some(dirs::state_dir()?.join("quaderno4linux").join(name))
+}
+
+/// 標準エラー出力と、作成できればログファイルにログを出力する。MCP サーバーはアプリと同時に動くので、
+/// アプリのログを上書きしないよう別のファイル (`mcp.log`) に出す。
+fn init_logging(file_name: &str) {
+    let file = state_file(file_name).and_then(|path| {
         std::fs::create_dir_all(path.parent()?).ok()?;
         File::create(path).ok()
     });

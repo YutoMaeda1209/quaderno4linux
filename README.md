@@ -5,6 +5,24 @@ Rust と [GPUI Kit](https://github.com/longbridge/gpui-kit) (GPUI + GPUI Compone
 
 動作環境、機能などは [Wiki](https://github.com/YutoMaeda1209/quaderno4linux/wiki) を参照してください。
 
+## MCP サーバー
+
+`quaderno4linux mcp` で、端末の文書を操作する MCP サーバー (stdio) を起動できます。\
+先にアプリで端末とペアリングしておいてください。端末は自動で探し、USB で接続された端末は USB Ethernet モードに切り替え、それ以外はペアリング済みの端末と Bluetooth PAN でつなぎます (終了時に切断します)。アドレスは `--connect <address>` でも指定できます。
+
+```sh
+claude mcp add quaderno -- quaderno4linux mcp   # Claude Code に登録する例
+```
+
+| ツール | 内容 |
+| --- | --- |
+| `device_info` | 端末の名前、ファームウェア、バッテリー残量、空き容量 |
+| `list` | フォルダの中身の一覧 (`recursive` でサブフォルダも) |
+| `download` / `upload` | ローカルとの間の転送 (フォルダごとも可) |
+| `create_folder` / `rename` / `move` / `copy` / `delete` | 文書とフォルダの整理 |
+
+端末上のパスは `Document/Notes/a.pdf` の形で指定します。ログは `~/.local/state/quaderno4linux/mcp.log` に出ます。
+
 ## 開発
 
 ### DevContainer

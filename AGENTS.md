@@ -15,6 +15,8 @@ Rust と GPUI Kit で実装しています。機能や使い方は [README.md](R
     ほかのサービスに対応するときは `CloudStorage` を実装し、`mod.rs` の `Provider` に追加する
   - `tasks.rs`: バックグラウンド処理
   - `update.rs`: 起動時の新しいバージョンの確認 (GitHub の Releases)
+  - `mcp.rs`: `quaderno4linux mcp` で起動する MCP サーバー (stdio。プロトコルは `rmcp` で扱う)。端末の文書を操作するツールを提供する。\
+    GUI は使わず、標準出力はプロトコル専用なのでログは標準エラー出力と `mcp.log` に出す
 - `crates/quaderno-mock`: 開発とテスト用のモック端末。E2E テスト (`tests/end_to_end.rs`) もここにある
 - `docs`: GitHub Pages (<https://yutomaeda1209.github.io/quaderno4linux/>) のホームページ (`index.md`) とプライバシーポリシー (`privacy.md`)。\
   Google の OAuth 同意画面に登録している。アプリが扱うデータや通信先を変えたら、プライバシーポリシーも更新する
