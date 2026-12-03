@@ -12,11 +12,11 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
-use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui_kit::{AnyElement, App, Context, Entity, ScrollHandle, SharedString, Window, div, prelude::*, px};
 use quaderno_core::{EapConfig, Error, Proxy, StaticIp, WifiConfig, WifiNetwork, WifiStatus};
 
 use super::{ChoiceSelect, Loading, choice, choice_select, load_failed, loading_indicator, set_loaded};
-use crate::app::QuadernoApp;
+use crate::app::{QuadernoApp, scroll_shadows};
 
 /// Wi-Fi のタブに表示する状態。
 pub(super) type WifiPanel = Entity<Loading<WifiStatus>>;
@@ -46,7 +46,8 @@ type NetworkSelect = Entity<SelectState<SearchableVec<NetworkChoice>>>;
 const EAP_PHASE2: [(&str, &str); 4] = [("mschapv2", "MSCHAPv2"), ("gtc", "GTC"), ("mschap", "MSCHAP"), ("pap", "PAP")];
 
 /// Wi-Fi のタブ。操作はその場で端末に反映し、ダイアログの「保存」とは関係しない。
-pub(super) fn wifi_tab(view: &Entity<QuadernoApp>, panel: &WifiPanel, cx: &App) -> AnyElement {
+/// `scroll` は保存済みのネットワークの一覧のスクロール位置。
+pub(super) fn wifi_tab(view: &Entity<QuadernoApp>, panel: &WifiPanel, scroll: &ScrollHandle, cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let note = div().text_xs().text_color(muted).child("Wi-Fi の設定は、操作するとすぐに端末に反映されます。");
     let status = match panel.read(cx) {
@@ -89,7 +90,9 @@ pub(super) fn wifi_tab(view: &Entity<QuadernoApp>, panel: &WifiPanel, cx: &App) 
     } else if status.saved.is_empty() {
         div().text_sm().text_color(muted).child("保存済みのネットワークはありません").into_any_element()
     } else {
-        v_flex().id("wifi-saved").gap_2().max_h(px(200.)).overflow_y_scroll().children(rows).into_any_element()
+        let list =
+            v_flex().id("wifi-saved").track_scroll(scroll).gap_2().max_h(px(200.)).overflow_y_scroll().children(rows);
+        div().relative().child(list).child(scroll_shadows(scroll)).into_any_element()
     };
     let add =
         {

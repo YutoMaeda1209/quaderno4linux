@@ -11,9 +11,9 @@ use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
-use gpui_kit::{Context, Entity, Focusable, SharedString, Window, prelude::*, px};
+use gpui_kit::{Context, Entity, Focusable, ScrollHandle, SharedString, Window, div, prelude::*, px};
 
-use crate::app::QuadernoApp;
+use crate::app::{QuadernoApp, scroll_shadows};
 use crate::update::Release;
 
 type Submit = Rc<dyn Fn(&mut QuadernoApp, String, &mut Window, &mut Context<QuadernoApp>)>;
@@ -113,6 +113,8 @@ impl QuadernoApp {
     /// HTML を既定のアプリで開く。
     pub fn show_licenses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
+        // ダイアログの中身は描くたびに作り直されるので、スクロール位置はその外で持つ。
+        let scroll = ScrollHandle::new();
         window.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
             let theme = cx.theme();
@@ -120,6 +122,7 @@ impl QuadernoApp {
             let paragraphs = LICENSE.split("\n\n").map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "));
             let license = v_flex()
                 .id("license-text")
+                .track_scroll(&scroll)
                 .gap_2()
                 .max_h(px(320.))
                 .overflow_y_scroll()
@@ -146,7 +149,12 @@ impl QuadernoApp {
                 .title("ライセンス")
                 .description(format!("Quaderno4Linux {}", env!("CARGO_PKG_VERSION")))
                 .width(px(560.))
-                .child(v_flex().gap_3().child(license).child(h_flex().child(third_party)))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(div().relative().child(license).child(scroll_shadows(&scroll)))
+                        .child(h_flex().child(third_party)),
+                )
                 .button_props(DialogButtonProps::default().ok_text("閉じる"))
         });
     }

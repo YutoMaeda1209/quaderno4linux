@@ -14,7 +14,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::table::TableState;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, TitleBar, h_flex, v_flex};
-use gpui_kit::{ClickEvent, Context, Entity, FocusHandle, Focusable, StyleRefinement, Window, div, prelude::*, px};
+use gpui_kit::{
+    Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, ScrollHandle, StyleRefinement, Window, black, canvas,
+    div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, transparent_black,
+};
 use quaderno_core::bluetooth::{self, BluetoothDevice};
 use quaderno_core::usb::UsbNetMode;
 use quaderno_core::{
@@ -115,6 +118,10 @@ pub struct QuadernoApp {
     /// 接続中の端末の、前回の同期の状態。同期がオフなら `None`。
     pub sync_state: Option<SyncState>,
 
+    /// サイドバーと「見つかった端末」の一覧のスクロール位置。続きがあることを示す影に使う。
+    pub sidebar_scroll: ScrollHandle,
+    pub device_list_scroll: ScrollHandle,
+
     pub busy: Option<TaskProgress>,
     pub log: Vec<String>,
     /// 次の通知の ID。通知を 1 つずつ消せるようにするため。
@@ -164,6 +171,8 @@ impl QuadernoApp {
             table,
             sync_settings,
             sync_state: None,
+            sidebar_scroll: ScrollHandle::new(),
+            device_list_scroll: ScrollHandle::new(),
             busy: None,
             log,
             next_toast_id: 0,
@@ -617,9 +626,9 @@ impl QuadernoApp {
 
         let device_list = v_flex()
             .id("devices")
+            .track_scroll(&self.device_list_scroll)
+            .size_full()
             .gap_1()
-            .flex_1()
-            .min_h_0()
             .overflow_y_scroll()
             .when(self.devices.is_empty(), |el| {
                 el.child(
@@ -649,15 +658,11 @@ impl QuadernoApp {
         );
 
         // ウィンドウが低いと欄が入りきらないので、サイドバーごとスクロールできるようにする。
-        v_flex()
+        let sidebar = v_flex()
             .id("sidebar")
-            .w(px(280.))
-            .h_full()
-            .flex_shrink_0()
+            .track_scroll(&self.sidebar_scroll)
+            .size_full()
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
             .p_3()
             .gap_4()
             .child(
@@ -687,10 +692,28 @@ impl QuadernoApp {
                     .flex_1()
                     .min_h(px(DEVICE_LIST_MIN_HEIGHT))
                     .overflow_hidden()
-                    .child(device_list),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(device_list)
+                            .child(scroll_shadows(&self.device_list_scroll)),
+                    ),
             )
             .child(section("cloud-sync", "クラウド同期").child(sync_section))
-            .child(section("pairing", "ペアリング").child(pairing_status).child(h_flex().child(pair_button)))
+            .child(section("pairing", "ペアリング").child(pairing_status).child(h_flex().child(pair_button)));
+
+        div()
+            .relative()
+            .w(px(280.))
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(sidebar)
+            .child(scroll_shadows(&self.sidebar_scroll))
     }
 
     fn render_bluetooth(&self, disabled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -750,6 +773,44 @@ impl QuadernoApp {
         }
         bar
     }
+}
+
+/// スクロールの続きを示す影の高さ。
+const SCROLL_SHADOW_HEIGHT: f32 = 12.;
+
+/// `handle` で追っているスクロールできる要素に重ねて、まだ続きがある方向 (上と下) に影を描く。親は
+/// `relative()` にし、スクロールする要素と同じ大きさにしておく。描くたびにスクロール位置を読むので、
+/// スクロールしても表示が古いまま残らない。影はマウス操作を遮らない。
+pub fn scroll_shadows(handle: &ScrollHandle) -> impl IntoElement {
+    let handle = handle.clone();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scrolled = -handle.offset().y;
+            let remaining = handle.max_offset().y - scrolled;
+            let height = if bounds.size.height < px(SCROLL_SHADOW_HEIGHT * 2.) {
+                bounds.size.height / 2.
+            } else {
+                px(SCROLL_SHADOW_HEIGHT)
+            };
+            let shadow = black().opacity(0.18);
+            // 角度 180 度は上から下、0 度は下から上へのグラデーション。
+            let fade = |angle| {
+                linear_gradient(angle, linear_color_stop(shadow, 0.), linear_color_stop(transparent_black(), 1.))
+            };
+            if scrolled > px(0.5) {
+                let top = Bounds::new(bounds.origin, size(bounds.size.width, height));
+                window.paint_quad(fill(top, fade(180.)));
+            }
+            if remaining > px(0.5) {
+                let bottom =
+                    Bounds::new(point(bounds.origin.x, bounds.bottom() - height), size(bounds.size.width, height));
+                window.paint_quad(fill(bottom, fade(0.)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// 「見つかった端末」の欄の最小の高さ。見出しと、端末がないときの 2 行の説明が入る高さ。

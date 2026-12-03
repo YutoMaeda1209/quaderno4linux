@@ -9,7 +9,7 @@ use gpui_kit::component::select::SelectState;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{ActiveTheme, IndexPath, WindowExt, h_flex, v_flex};
-use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui_kit::{AnyElement, App, Context, Entity, ScrollHandle, SharedString, Window, div, prelude::*, px};
 
 use self::general::GeneralForm;
 use self::wifi::WifiPanel;
@@ -121,6 +121,8 @@ impl QuadernoApp {
         cx: &mut Context<Self>,
     ) {
         let tab = cx.new(|_| 0usize);
+        // ダイアログの中身は描くたびに作り直されるので、スクロール位置はその外で持つ。
+        let wifi_scroll = ScrollHandle::new();
         let view = cx.entity();
         window.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
@@ -143,7 +145,7 @@ impl QuadernoApp {
                 (0, Loading::Pending) => loading_indicator("端末の設定を読み込んでいます", cx),
                 (0, Loading::Failed) => load_failed("端末の設定を読み込めませんでした", cx),
                 (0, Loading::Ready(form)) => form.render(&view),
-                _ => wifi::wifi_tab(&view, &wifi, cx),
+                _ => wifi::wifi_tab(&view, &wifi, &wifi_scroll, cx),
             };
             let general = general.clone();
             dialog
