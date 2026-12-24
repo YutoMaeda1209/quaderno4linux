@@ -15,10 +15,9 @@ log.workspace = true
 env_logger = "0.11"
 tiny_http = { version = "0.12", features = ["ssl-openssl"] }
 rcgen = "0.13"
-rsa = { version = "0.9", features = ["sha2", "pem"] }
-sha2 = "0.10"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha2 = "0.11"
 base64 = "0.22"
-rand = "0.8"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 

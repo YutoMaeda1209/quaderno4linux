@@ -15,7 +15,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use reqwest::blocking::Client;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
 use serde::Deserialize;
 use serde_json::json;
@@ -141,7 +141,7 @@ impl Registration {
             return Err(Error::Registration("PIN が正しくありません".into()));
         }
 
-        let private_key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+        let private_key = PrivateKey::new(&mut rand::rng(), 2048)
             .map_err(|e| Error::Registration(format!("RSA 鍵の生成に失敗しました: {e}")))?;
         let public_pem = private_key
             .to_public_key()
