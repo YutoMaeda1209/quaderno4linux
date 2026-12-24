@@ -16,7 +16,7 @@ use quaderno_core::ROOT_FOLDER_ID;
 use quaderno_core::address::{HTTP_PORT, HTTPS_PORT};
 use quaderno_core::crypto::{DiffieHellman, SessionKeys, normalize_dh, random_bytes};
 use rsa::pkcs8::DecodePublicKey;
-use rsa::{Pkcs1v15Sign, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PublicKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -64,7 +64,7 @@ struct Pairing {
 struct State {
     pin: String,
     pairing: Option<Pairing>,
-    clients: HashMap<String, RsaPublicKey>,
+    clients: HashMap<String, PublicKey>,
     nonces: HashMap<String, String>,
     sessions: Vec<String>,
     nodes: HashMap<String, Node>,
@@ -408,7 +408,7 @@ fn register(state: &Arc<Mutex<State>>, method: &Method, path: &str, body: &[u8])
             let data = String::from_utf8(keys.unwrap(&wrapped)?)?;
             anyhow::ensure!(data.len() > 36, "short client data");
             let (id, pem) = data.split_at(36);
-            let key = RsaPublicKey::from_public_key_pem(pem).context("bad public key")?;
+            let key = PublicKey::from_public_key_pem(pem).context("bad public key")?;
             s.clients.insert(id.to_string(), key);
             println!("[mock] registered client {id}");
             no_content()

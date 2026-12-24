@@ -13,14 +13,14 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
-num-bigint = { version = "0.4", features = ["rand"] }
-rand = "0.8"
-sha2 = "0.10"
-hmac = "0.12"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-rsa = { version = "0.9", features = ["sha2", "pem"] }
+num-bigint = "0.4"
+rand = "0.10"
+sha2 = "0.11"
+hmac = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 urlencoding = "2"

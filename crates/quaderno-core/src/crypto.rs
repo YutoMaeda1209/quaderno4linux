@@ -5,10 +5,10 @@
 //! * HMAC-SHA256 によるメッセージ認証
 //! * AES-128-CBC の「鍵ラップ」 (`AES-CBC(PKCS7(data || HMAC(data)[..8])) || IV`)
 
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
-use hmac::{Hmac, Mac};
-use num_bigint::{BigUint, RandBigInt};
-use rand::RngCore;
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+use hmac::{Hmac, KeyInit, Mac};
+use num_bigint::BigUint;
+use rand::Rng;
 use sha2::Sha256;
 
 use crate::error::{Error, Result};
@@ -44,8 +44,7 @@ pub struct DiffieHellman {
 impl DiffieHellman {
     pub fn new() -> Self {
         let prime = BigUint::parse_bytes(MODP_2048_HEX.as_bytes(), 16).expect("valid prime");
-        let mut rng = rand::thread_rng();
-        let secret = rng.gen_biguint(256) | BigUint::from(1u8) << 255;
+        let secret = BigUint::from_bytes_be(&random_bytes::<32>()) | BigUint::from(1u8) << 255;
         Self { prime, secret }
     }
 
@@ -105,7 +104,7 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    rand::thread_rng().fill_bytes(&mut out);
+    rand::rng().fill_bytes(&mut out);
     out
 }
 
@@ -140,7 +139,7 @@ impl SessionKeys {
         let mut plain = Vec::with_capacity(data.len() + 8);
         plain.extend_from_slice(data);
         plain.extend_from_slice(&kwa[..8]);
-        let mut out = Aes128CbcEnc::new(&self.key_wrap_key.into(), iv.into()).encrypt_padded_vec_mut::<Pkcs7>(&plain);
+        let mut out = Aes128CbcEnc::new(&self.key_wrap_key.into(), iv.into()).encrypt_padded_vec::<Pkcs7>(&plain);
         out.extend_from_slice(iv);
         out
     }
@@ -152,7 +151,7 @@ impl SessionKeys {
         let (cipher, iv) = wrapped.split_at(wrapped.len() - 16);
         let iv: [u8; 16] = iv.try_into().expect("16 bytes");
         let plain = Aes128CbcDec::new(&self.key_wrap_key.into(), &iv.into())
-            .decrypt_padded_vec_mut::<Pkcs7>(cipher)
+            .decrypt_padded_vec::<Pkcs7>(cipher)
             .map_err(|_| Error::Registration("復号に失敗しました".into()))?;
         if plain.len() < 8 {
             return Err(Error::Registration("復号データが短すぎます".into()));
@@ -195,6 +194,18 @@ mod tests {
             assert_eq!(wrapped.len() % 16, 0);
             assert_eq!(keys.unwrap(&wrapped).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn wrap_known_vector() {
+        // OpenSSL の AES-128-CBC で作った値。往復だけでは、端末と互換性がなくなっても気付けない。
+        let iv: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let wrapped = SessionKeys::derive(b"shared", b"salt").wrap_with_iv(b"hello world", &iv);
+        let hex: String = wrapped.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "02659a6ccf37181420a34c925283bb480305dba9f3d3f1d749dd331bf96fa5a0000102030405060708090a0b0c0d0e0f"
+        );
     }
 
     #[test]

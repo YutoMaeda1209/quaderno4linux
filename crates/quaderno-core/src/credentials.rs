@@ -5,7 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
 use rsa::pkcs8::{DecodePrivateKey, LineEnding};
 
@@ -19,7 +19,7 @@ const CERTIFICATE_FILE: &str = "device_certificate.pem";
 #[derive(Clone)]
 pub struct Credentials {
     pub client_id: String,
-    pub private_key: RsaPrivateKey,
+    pub private_key: PrivateKey,
     /// ペアリング時に端末の CA が発行した証明書 (参考情報)。
     pub certificate: Option<String>,
 }
@@ -31,9 +31,9 @@ impl std::fmt::Debug for Credentials {
 }
 
 impl Credentials {
-    pub fn parse_key(pem: &str) -> Result<RsaPrivateKey> {
-        RsaPrivateKey::from_pkcs1_pem(pem)
-            .or_else(|_| RsaPrivateKey::from_pkcs8_pem(pem))
+    pub fn parse_key(pem: &str) -> Result<PrivateKey> {
+        PrivateKey::from_pkcs1_pem(pem)
+            .or_else(|_| PrivateKey::from_pkcs8_pem(pem))
             .map_err(|e| Error::Auth(format!("秘密鍵を読み込めません: {e}")))
     }
 }
@@ -123,7 +123,7 @@ mod tests {
     fn save_and_load() {
         let dir = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(dir.path());
-        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let key = PrivateKey::new(&mut rand::rng(), 1024).unwrap();
         let creds = Credentials { client_id: "abc".into(), private_key: key.clone(), certificate: Some("cert".into()) };
         store.save(&creds).unwrap();
         let loaded = CredentialStore::load_pair(&dir.path().join(CLIENT_ID_FILE), &dir.path().join(PRIVATE_KEY_FILE))
