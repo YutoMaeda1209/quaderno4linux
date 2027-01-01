@@ -65,6 +65,7 @@ cargo test --workspace
 
 ## 実装の決まり
 
+- 実装する機能はできる限り自作せず、既存のメジャーなライブラリやフレームワークを使ってください。
 - UI は GPUI Kit の部品で組み、同等の部品があるものを自作しないでください。\
   import は `gpui_kit::` と `gpui_kit::component::` を使います (`gpui` / `gpui_component` は直接使わない)。
 - 通信など時間のかかる処理は `run_task` (`tasks.rs`) でバックグラウンドスレッドに出し、UI スレッドをブロックしないでください。\
