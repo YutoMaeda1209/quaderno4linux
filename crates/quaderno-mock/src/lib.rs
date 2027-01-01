@@ -114,7 +114,7 @@ impl MockDevice {
             SocketAddr::new(ip, HTTPS_PORT),
             tiny_http::SslConfig {
                 certificate: cert.cert.pem().into_bytes(),
-                private_key: cert.key_pair.serialize_pem().into_bytes(),
+                private_key: cert.signing_key.serialize_pem().into_bytes(),
             },
         )
         .map_err(|e| anyhow!("bind {HTTPS_PORT}: {e}"))?;
